@@ -2097,6 +2097,13 @@ _ensure_column("trades", "part_cfg", "TEXT")
 _ensure_column("trades", "part_done", "INTEGER DEFAULT 0")
 _ensure_column("trades", "part_r", "REAL DEFAULT 0")
 _ensure_column("trades", "part_pct", "REAL DEFAULT 0")
+# suivi du prix APRÈS clôture (section 17 « Statistiques & rapports ») : ne modifie jamais outcome / result_r
+_ensure_column("trades", "close_price", "REAL")
+_ensure_column("trades", "post_mfe", "REAL")        # mouvement favorable max après clôture (points de prix)
+_ensure_column("trades", "post_mfe_ts", "INTEGER")  # bougie de ce maximum
+_ensure_column("trades", "post_tp_ts", "INTEGER")   # 1re bougie qui aurait touché le TP après un SL / BE
+_ensure_column("trades", "post_until", "INTEGER")   # fin du suivi
+_ensure_column("trades", "post_done", "INTEGER DEFAULT 0")
 
 
 # --- paramètres / méta -------------------------------------------------------
@@ -2537,6 +2544,21 @@ def count_open(symbol):
     # sinon un nouveau signal pourrait être publié (et un 2e ordre envoyé) avant confirmation.
     return _q("SELECT COUNT(*) n FROM trades WHERE symbol=? AND status IN ('OPEN','PENDING','EXECUTING')",
               (symbol,)).fetchone()["n"]
+
+
+def claim_once(key):
+    """Réserve `key` de façon ATOMIQUE (SQLite) : True pour le 1er appelant seulement, False pour tous les suivants
+    (autre thread, autre passage, redémarrage). À appeler AVANT d'envoyer quoi que ce soit."""
+    cur = _q("INSERT OR IGNORE INTO meta(key, value) VALUES(?, '1')", (str(key)[:400],), commit=True)
+    return cur.rowcount == 1
+
+
+def add_trade_once(**t):
+    """add_trade, mais retourne None (au lieu de lever) si signal_key existe déjà : le signal a déjà été enregistré -> rien à renvoyer."""
+    try:
+        return add_trade(**t)
+    except sqlite3.IntegrityError:
+        return None
 
 
 def add_trade(**t):
@@ -6014,6 +6036,13 @@ def _post(method, data=None, files=None, _retry=True):
     try:
         r = requests.post(f"{TELEGRAM_API}/{method}", data=data, files=files, timeout=30)
         res = r.json()
+    except requests.exceptions.ReadTimeout as e:
+        # Telegram a PEUT-ÊTRE déjà publié le message (la réponse seule s'est perdue). Renvoyer = DOUBLON (même signal 2, 3... fois).
+        # Pour un envoi de message on le considère donc « parti » : ni renvoi automatique, ni repli photo -> texte.
+        print(f"[telegram] {method} : réponse perdue (timeout) — message considéré envoyé, PAS de renvoi ({e})")
+        if method in ("sendMessage", "sendPhoto", "sendSticker", "sendAnimation"):
+            return {"ok": True, "result": {}, "ambiguous": True}
+        return None
     except Exception as e:
         print(f"[telegram] erreur {method}: {e}")
         return None
@@ -7117,6 +7146,7 @@ def _menu_keyboard():
         [{"text": "⚙️ Paramètres signal", "callback_data": "menu:signal"}, {"text": "💰 Money management", "callback_data": "mm:home"}],
         [{"text": "🏦 Compte", "callback_data": "acc:home"}, {"text": "👤 Manuel", "callback_data": "man:home"}],
         [{"text": "📈 Trade", "callback_data": "mtr:home"}, {"text": "📌 Positions broker", "callback_data": "mpos:home"}],
+        [{"text": "📊 Rapports", "callback_data": "rap:home"}],
         [{"text": "🔄 Actualiser", "callback_data": "menu:home"}],
     ]}
 
@@ -7199,6 +7229,7 @@ def handle_command(text):
                "/mm — money management : compounding, réduction après SL / drawdown, objectif et perte du jour, limites de trades (OFF par défaut)\n"
                "/levier [valeur] — levier (indicatif, calcul de marge)\n"
                "/stats — statistiques (jour / semaine + taux par RR)\n"
+               "/rapport — rapports détaillés : WR, RR cumulé, séries, par actif / TF / session, suivi après TP/SL\n"
                "/statut — prix BTC / Gold et dernière bougie scannée\n"
                "/testgroupe — envoie un message test au groupe (vérifie CHAT_ID_GROUPE)\n"
                "/trades — positions en cours (avec RR actuel)\n"
@@ -7464,6 +7495,19 @@ def handle_command(text):
             except ValueError:
                 return ("Montant invalide. Exemple : /risque 10", None)
         return (_risk_text(), _risk_keyboard())
+    if cmd == "/qmlgatr":   # multiplicateur ATR du SL de QML GAGNANT, écrit à la main : /qmlgatr 1.3 · /qmlgatr auto
+        if len(parts) > 1:
+            try:
+                if parts[1].lower() in ("auto", "defaut", "défaut"):
+                    set_qmlg_sl_atr(None)
+                else:
+                    v = float(parts[1].replace(",", "."))
+                    if not 0 <= v <= 10:
+                        raise ValueError
+                    set_qmlg_sl_atr(v)
+            except ValueError:
+                return ("Valeur invalide (0 à 10). Exemples : /qmlgatr 1.3 · /qmlgatr auto", None)
+        return (_qmlg_menu_text(), _qmlg_keyboard())
     if cmd == "/levier":
         if len(parts) > 1:
             try:
@@ -7502,6 +7546,8 @@ def handle_command(text):
             return (f"Aucun média enregistré pour {MEDIA_CATS[cat]}.", None)
         to_group_media(cat)
         return (f"✅ Envoyé au groupe ({MEDIA_CATS[cat]}).", None)
+    if cmd in ("/rapport", "/rapports"):   # 📊 menu Rapports : global / par actif / par TF / par session / historique + paramètres
+        return rap_view("glob")
     if cmd == "/stats":
         d, w, mo = _period_starts()
         lines = [
@@ -7972,6 +8018,8 @@ def _handle_update(u):
                 _edit(cq, _vcrt_tf_text(), _vcrt_tf_keyboard())
         elif data.startswith("qml:"):
             ack = _qml_callback(cq, data[4:])
+        elif data.startswith("rap:"):
+            ack = _rap_callback(cq, data[4:])
         elif data.startswith("qmlg:"):
             ack = _qmlg_callback(cq, data[5:])
         elif data.startswith("ft:"):
@@ -8702,7 +8750,7 @@ def publish_signal(symbol, candles, events, sig, companion=False):
     # sur le groupe et le bot ne dépend jamais de l'exécution MT5. L'exécution est tracée à part (exec_status).
     initial_status = "PENDING" if sig.get("order") == "LIMIT" else "OPEN"
 
-    trade_id = add_trade(
+    trade_id = add_trade_once(
         status=initial_status,
         order_type=sig.get("order", "MARKET"), placed_ts=sig["t"], ref_price=sig.get("ref_price"),
         sent_admin=0, sent_group=0,   # passent à 1 seulement quand Telegram a confirmé l'envoi
@@ -8714,6 +8762,8 @@ def publish_signal(symbol, candles, events, sig, companion=False):
         lot=lot_info["lot"], leverage=leverage, opened_ts=now_ts(), last_ts=sig["t"],
         exec_status="PENDING" if (is_market and mt5_enabled) else None,
         part_cfg=_partial_cfg_json())   # niveaux partiels figés (None = partiels OFF)
+    if trade_id is None:   # signal_key déjà pris par un autre passage : AUCUN message, AUCUN ordre
+        return False
     try:
         signal_log_block(symbol, sig, dec)
     except Exception as e:   # un souci de log ne doit jamais bloquer un signal
@@ -8877,7 +8927,7 @@ def retry_unsent_signals():
         tries, last = _retry_state.get(t["id"], [0, 0.0])
         if time.time() - last < 30:
             continue
-        if t["status"] not in ("OPEN", "PENDING") or tries >= 8:
+        if t["status"] not in ("OPEN", "PENDING") or tries >= 3:
             print(f"[retry] signal #{t['id']} abandonné (trade {t['status']}, {tries} essais)")
             update_trade(t["id"], sent_admin=1, sent_group=1)
             continue
@@ -9157,6 +9207,581 @@ def _run(port):
     app.run(host="0.0.0.0", port=port)
 
 
+# ============================================================================
+# 17. STATISTIQUES & RAPPORTS — menu « 📊 Rapports »
+#
+# Les statistiques sont calculées sur les CLÔTURES RÉELLES de la base SQLite (table trades : un trade = une ligne, signal_key UNIQUE,
+# donc jamais compté deux fois), pas sur les messages de signaux. Win Rate = TP / (TP + SL) x 100 ; les BE sont comptés à part
+# et interrompent les séries. RR cumulé = somme des result_r. Chaque vue peut être filtrée par stratégie et par période.
+#
+# SUIVI APRÈS TP / SL : après la clôture d'un trade, le bot continue de lire le prix (bougies M1) pendant une durée réglable et
+# note le mouvement FAVORABLE qui a suivi (points, moment), et si le TP aurait finalement été touché. C'est un mouvement
+# HYPOTHÉTIQUE : le résultat réel du trade (TP / SL / BE, result_r) n'est JAMAIS modifié par ce suivi.
+#
+# RAPPORT DE FIN DE SESSION : ASIE (0h -> ouverture de Londres), LONDRES (ouverture de Londres -> ouverture de New York),
+# NEW YORK (SESSION_NY), heures UTC. Un seul rapport par session et par jour (verrou atomique), envoyé à l'admin seulement.
+# ============================================================================
+RAP_SESSIONS = ("ASIE", "LONDRES", "NEW YORK")
+RAP_POST_DURS = ("30", "60", "120", "240", "SESSION")
+RAP_POST_LBL = {"30": "30 min", "60": "1 h", "120": "2 h", "240": "4 h", "SESSION": "Fin de session"}
+RAP_STRATS = {"all": "Toutes", "QMLG": "QML GAGNANT", "QML": "QML", "FT": "FIBTREND", "VCRT": "VRAI CRT",
+              "CRT": "CRT", "BOS": "BOS/CHoCH", "MAN": "Manuel"}
+RAP_PERIODS = {"all": "Tout", "m": "Mois", "w": "Semaine", "d": "Jour"}
+RAP_VIEWS = {"glob": "📊 Rapport global", "sym": "💱 Par actif", "tf": "⏱️ Par timeframe", "ses": "🌍 Par session",
+             "hist": "📋 Historique"}
+RAP_END_GRACE_SEC = 3 * 3600      # un rapport de session est encore envoyé jusqu'à 3 h après la fin (redémarrage du bot)
+RAP_SL_MIN_SAMPLE = 10            # en dessous : aucune recommandation sur le SL (échantillon trop petit)
+RAP_HISTORY_LINES = 12
+_RAP_TOGGLES = {"auto": ("rap_auto", "Rapport automatique"), "session": ("rap_session", "Rapport fin de session"),
+                "post": ("rap_post", "Suivi après TP/SL"), "detail": ("rap_detail", "Historique détaillé")}
+
+
+def get_rap_auto():
+    """Interrupteur général des rapports AUTOMATIQUES (ON par défaut). OFF : rien ne part tout seul, les rapports restent consultables."""
+    return _get_bool_setting("rap_auto", True)
+
+
+def get_rap_session():
+    return _get_bool_setting("rap_session", True)
+
+
+def get_rap_post():
+    return _get_bool_setting("rap_post", True)
+
+
+def get_rap_detail():
+    return _get_bool_setting("rap_detail", True)
+
+
+def get_rap_post_dur():
+    return _get_choice("rap_post_dur", "120", RAP_POST_DURS)
+
+
+# --- sessions (UTC) ----------------------------------------------------------------------------------------
+def _rap_hours():
+    lo, ny0, ny1 = SESSION_LONDON[0], SESSION_NY[0], SESSION_NY[1]
+    if not (0 < lo < ny0 < ny1 <= 24):   # réglages d'env incohérents : valeurs classiques
+        lo, ny0, ny1 = 7, 12, 21
+    return lo, ny0, ny1
+
+
+def rap_session_of(ts):
+    h = datetime.fromtimestamp(ts, timezone.utc).hour
+    lo, ny0, ny1 = _rap_hours()
+    if h < lo:
+        return "ASIE"
+    if h < ny0:
+        return "LONDRES"
+    if h < ny1:
+        return "NEW YORK"
+    return "HORS SESSION"
+
+
+def rap_session_window(name):
+    lo, ny0, ny1 = _rap_hours()
+    return {"ASIE": (0, lo), "LONDRES": (lo, ny0), "NEW YORK": (ny0, ny1)}[name]
+
+
+# --- lecture d'un trade ------------------------------------------------------------------------------------
+def rap_strategy(row):
+    kind = str(row.get("kind") or "").upper()
+    suf = (str(row.get("signal_key") or "").split(":") + ["", "", "", ""])[3]
+    if kind == "QMLG":
+        return "QMLG"
+    if kind == "FIBTREND" or suf == "ft":
+        return "FT"
+    if kind == "VCRT" or suf == "vcrt":
+        return "VCRT"
+    if kind == "CRT" or suf in ("crt", "crtpoi"):
+        return "CRT"
+    if kind == "QML" or suf == "qml":
+        return "QML"
+    if kind == "MANUAL":
+        return "MAN"
+    return "BOS"
+
+
+def rap_entry_ts(row):
+    return int(row.get("filled_ts") or row.get("opened_ts") or 0)
+
+
+def rap_exit_price(row):
+    """Prix de sortie : TP -> tp, SL -> SL initial, BE -> entrée. Valeur enregistrée (close_price) si elle existe."""
+    if row.get("close_price") is not None:
+        return float(row["close_price"])
+    out = row.get("outcome")
+    try:
+        if out == "TP" and row.get("tp") is not None:
+            return float(row["tp"])
+        if out == "SL":
+            return float(row.get("sl_initial") if row.get("sl_initial") is not None else row["sl"])
+        if out == "BE":
+            return float(row["entry"])
+    except (TypeError, ValueError, KeyError):
+        return None
+    return None
+
+
+def _rap_tf_sec(row):
+    m = re.match(r"^([MH])(\d+)$", str(row.get("timeframe") or "").strip().upper())
+    if not m:
+        return TF_SEC
+    return int(m.group(2)) * (60 if m.group(1) == "M" else 3600)
+
+
+def _rap_dec(symbol):
+    return SYMBOLS.get(symbol, {}).get("decimals", 2)
+
+
+# --- statistiques (fonctions PURES) ------------------------------------------------------------------------
+def rap_stats(rows):
+    """Statistiques d'une liste de trades clôturés. Un trade n'est compté qu'une fois (id / signal_key). Pas d'accès base."""
+    seen, clean = set(), []
+    for r in rows:
+        if r.get("outcome") not in ("TP", "SL", "BE"):
+            continue
+        ident = r.get("id") if r.get("id") is not None else r.get("signal_key")
+        if ident in seen:
+            continue
+        seen.add(ident)
+        clean.append(r)
+    clean.sort(key=lambda r: (r.get("closed_ts") or 0, r.get("id") or 0))
+    tp = sum(1 for r in clean if r["outcome"] == "TP")
+    sl = sum(1 for r in clean if r["outcome"] == "SL")
+    be = sum(1 for r in clean if r["outcome"] == "BE")
+    rs = [float(r.get("result_r") or 0) for r in clean]
+    win, loss = sum(x for x in rs if x > 0), -sum(x for x in rs if x < 0)
+    pf = (win / loss) if loss > 0 else (None if win == 0 else float("inf"))
+    max_sl = max_tp = run_sl = run_tp = 0
+    curve, cum = [], 0.0
+    for r, x in zip(clean, rs):
+        cum += x
+        curve.append(cum)
+        if r["outcome"] == "SL":
+            run_sl, run_tp = run_sl + 1, 0
+        elif r["outcome"] == "TP":
+            run_tp, run_sl = run_tp + 1, 0
+        else:                       # un BE interrompt les deux séries
+            run_sl = run_tp = 0
+        max_sl, max_tp = max(max_sl, run_sl), max(max_tp, run_tp)
+    return {"n": len(clean), "tp": tp, "sl": sl, "be": be,
+            "wr": (100.0 * tp / (tp + sl)) if (tp + sl) else None,
+            "rr": cum, "gross_win": win, "gross_loss": loss, "pf": pf,
+            "max_sl": max_sl, "cur_sl": run_sl, "max_tp": max_tp, "cur_tp": run_tp,
+            "curve": curve, "rows": clean}
+
+
+def rap_post_stats(rows):
+    """Mouvement APRÈS clôture (suivi terminé seulement) : part des SL qui auraient fini au TP, mouvement moyen en R, délai."""
+    def risk(r):
+        try:
+            return abs(float(r["entry"]) - float(r["sl_initial"]))
+        except (TypeError, ValueError, KeyError):
+            return 0.0
+    done = [r for r in rows if r.get("post_done") and r.get("post_mfe") is not None]
+    sl = [r for r in done if r.get("outcome") == "SL"]
+    tp = [r for r in done if r.get("outcome") == "TP"]
+    sl_hit = [r for r in sl if r.get("post_tp_ts")]
+    mins = [(r["post_tp_ts"] - (r.get("closed_ts") or 0)) / 60.0 for r in sl_hit]
+    mfe_r = [r["post_mfe"] / risk(r) for r in sl if risk(r) > 0]
+    ext_r = [r["post_mfe"] / risk(r) for r in tp if risk(r) > 0]
+    return {"sl_n": len(sl), "sl_tp_after": len(sl_hit),
+            "sl_mfe_r": (sum(mfe_r) / len(mfe_r)) if mfe_r else None,
+            "sl_min_to_tp": (sum(mins) / len(mins)) if mins else None,
+            "tp_n": len(tp), "tp_ext_r": (sum(ext_r) / len(ext_r)) if ext_r else None,
+            "pending": sum(1 for r in rows if r.get("outcome") in ("TP", "SL", "BE") and not r.get("post_done")
+                           and r.get("post_until"))}
+
+
+def rap_sl_advice(ps):
+    """Recommandation statistique sur le SL — seulement si l'échantillon est assez grand."""
+    n = ps["sl_n"]
+    if n < RAP_SL_MIN_SAMPLE:
+        return (f"ℹ️ Échantillon insuffisant ({n} SL suivis, {RAP_SL_MIN_SAMPLE} minimum) : ne change ni le SL ni l'ATR "
+                f"pour l'instant.")
+    pct = 100.0 * ps["sl_tp_after"] / n
+    if pct >= 40:
+        return (f"⚠️ {pct:.0f} % des SL auraient fini au TP : SL probablement trop serré ou entrée prématurée. "
+                f"Teste un SL plus large (QML GAGNANT : /qmlgatr) puis mesure à nouveau.")
+    if pct <= 15:
+        return f"✅ Seulement {pct:.0f} % des SL auraient fini au TP : le SL paraît cohérent."
+    return f"ℹ️ {pct:.0f} % des SL auraient fini au TP : zone grise, accumule plus de trades avant de changer quoi que ce soit."
+
+
+# --- chargement base ---------------------------------------------------------------------------------------
+def rap_load(since=None, until=None, symbol=None, strat="all", ts="closed"):
+    """Trades clôturés (TP / SL / BE) de la base. ts : 'closed' (date de clôture) ou 'entry' (date d'entrée, pour les sessions)."""
+    col = "closed_ts" if ts == "closed" else "COALESCE(filled_ts, opened_ts)"
+    sql, args = "SELECT * FROM trades WHERE status='CLOSED' AND outcome IN ('TP','SL','BE')", []
+    if since is not None:
+        sql += f" AND {col}>=?"
+        args.append(int(since))
+    if until is not None:
+        sql += f" AND {col}<?"
+        args.append(int(until))
+    if symbol:
+        sql += " AND symbol=?"
+        args.append(symbol)
+    rows = [dict(r) for r in _q(sql + " ORDER BY closed_ts, id", tuple(args)).fetchall()]
+    if strat != "all":
+        rows = [r for r in rows if rap_strategy(r) == strat]
+    return rows
+
+
+# --- formats -----------------------------------------------------------------------------------------------
+def _rap_r(v):
+    return f"{v:+.2f}R"
+
+
+def _rap_wr(s):
+    return "—" if s["wr"] is None else f"{s['wr']:.1f} %"
+
+
+def _rap_pf(s):
+    return "—" if s["pf"] is None else ("∞" if s["pf"] == float("inf") else f"{s['pf']:.2f}")
+
+
+def _rap_dt(ts):
+    return datetime.fromtimestamp(int(ts), timezone.utc).strftime("%d/%m %H:%M")
+
+
+def _rap_cap(txt, limit=3900):
+    if len(txt) <= limit:
+        return txt
+    cut = txt[:limit].rsplit("\n", 1)[0]
+    return cut + "\n… (tronqué)"
+
+
+def rap_post_lines(ps):
+    """Bloc « Analyse après clôture » (vide si aucun suivi terminé)."""
+    if not (ps["sl_n"] or ps["tp_n"]):
+        extra = f" ({ps['pending']} en cours de suivi)" if ps["pending"] else ""
+        return [f"🔎 <b>Après clôture</b> : aucun suivi terminé pour l'instant{extra}."]
+    out = ["🔎 <b>Après clôture</b> (mouvement hypothétique, le résultat réel ne change pas)"]
+    if ps["sl_n"]:
+        pct = 100.0 * ps["sl_tp_after"] / ps["sl_n"]
+        out.append(f"• SL suivis : {ps['sl_n']} · le TP aurait été touché après : {ps['sl_tp_after']} ({pct:.0f} %)")
+        if ps["sl_mfe_r"] is not None:
+            out.append(f"• Mouvement favorable moyen après SL : {ps['sl_mfe_r']:.2f} R")
+        if ps["sl_min_to_tp"] is not None:
+            out.append(f"• Délai moyen jusqu'au TP après le SL : {ps['sl_min_to_tp']:.0f} min")
+    if ps["tp_n"] and ps["tp_ext_r"] is not None:
+        out.append(f"• Après TP ({ps['tp_n']} suivis) : le prix a encore couru {ps['tp_ext_r']:.2f} R en moyenne")
+    if ps["pending"]:
+        out.append(f"• {ps['pending']} trade(s) encore en cours de suivi")
+    out.append(rap_sl_advice(ps))
+    return out
+
+
+def rap_text_global(rows, strat="all", per="all"):
+    s = rap_stats(rows)
+    head = f"📊 <b>RAPPORT GLOBAL</b> · {RAP_STRATS.get(strat, strat)} · {RAP_PERIODS.get(per, per)}\n\n"
+    if not s["n"]:
+        return head + "Aucun trade clôturé pour ce filtre."
+    real = rap_stats([r for r in s["rows"] if r.get("mt5_position_id")])
+    lines = [head.rstrip(),
+             f"Win Rate : <b>{_rap_wr(s)}</b>   ·   RR cumulé : <b>{_rap_r(s['rr'])}</b>",
+             f"Trades : <b>{s['n']}</b>   ·   SL consécutifs max : <b>{s['max_sl']}</b>",
+             "",
+             f"✅ TP {s['tp']}  ·  ❌ SL {s['sl']}  ·  ➖ BE {s['be']}",
+             f"Gain brut {_rap_r(s['gross_win'])}  ·  Perte brute {_rap_r(-s['gross_loss'])}  ·  Profit Factor {_rap_pf(s)}",
+             f"Série SL : actuelle {s['cur_sl']} · max {s['max_sl']}   |   Série TP : actuelle {s['cur_tp']} · max {s['max_tp']}"]
+    if real["n"]:
+        lines.append(f"🔌 Exécutés sur MT5 : {real['n']} trade(s) · WR {_rap_wr(real)} · {_rap_r(real['rr'])} "
+                     f"(le reste = signaux suivis, sans ordre broker)")
+    else:
+        lines.append("🔌 Aucun trade exécuté sur MT5 dans ce filtre : ce sont des signaux suivis (simulation).")
+    by_strat = {}
+    for r in s["rows"]:
+        by_strat.setdefault(rap_strategy(r), []).append(r)
+    if strat == "all" and len(by_strat) > 1:
+        lines += ["", "<b>Par stratégie</b>"]
+        for k, rr in sorted(by_strat.items(), key=lambda kv: -rap_stats(kv[1])["rr"]):
+            st = rap_stats(rr)
+            lines.append(f"• {RAP_STRATS.get(k, k)} : {st['n']} tr · WR {_rap_wr(st)} · {_rap_r(st['rr'])}")
+    lines += [""] + rap_post_lines(rap_post_stats(s["rows"]))
+    return _rap_cap("\n".join(lines))
+
+
+def rap_text_table(rows, keyfn, title, strat="all", per="all"):
+    head = f"{title} · {RAP_STRATS.get(strat, strat)} · {RAP_PERIODS.get(per, per)}"
+    groups = {}
+    for r in rap_stats(rows)["rows"]:
+        groups.setdefault(keyfn(r), []).append(r)
+    if not groups:
+        return head + "\n\nAucun trade clôturé pour ce filtre."
+    stats = sorted(((k, rap_stats(v)) for k, v in groups.items()), key=lambda kv: -kv[1]["rr"])
+    w = max(len(str(k)) for k, _ in stats)
+    tab = [f"{'':<{w}}  {'Tr':>3} {'WR':>6} {'RR':>8} {'SLmax':>5}"]
+    for k, st in stats:
+        wr = "  —" if st["wr"] is None else f"{st['wr']:.0f}%"
+        tab.append(f"{str(k):<{w}}  {st['n']:>3} {wr:>6} {_rap_r(st['rr']):>8} {st['max_sl']:>5}")
+    return _rap_cap(f"{head}\n\n<pre>" + "\n".join(tab) + "</pre>")
+
+
+def rap_text_history(rows, strat="all", per="all", detail=None):
+    detail = get_rap_detail() if detail is None else detail
+    s = rap_stats(rows)
+    head = f"📋 <b>HISTORIQUE</b> · {RAP_STRATS.get(strat, strat)} · {RAP_PERIODS.get(per, per)}"
+    if not s["n"]:
+        return head + "\n\nAucun trade clôturé pour ce filtre."
+    out = [head, f"{RAP_HISTORY_LINES} derniers trades sur {s['n']} (RR cumulé total {_rap_r(s['rr'])})", ""]
+    start = max(0, s["n"] - RAP_HISTORY_LINES)
+    for i in range(s["n"] - 1, start - 1, -1):
+        r, dec = s["rows"][i], _rap_dec(s["rows"][i]["symbol"])
+        icon = {"TP": "✅", "SL": "❌", "BE": "➖"}[r["outcome"]]
+        out.append(f"#{r['id']} {r['symbol']} {r.get('timeframe') or '?'} {r['side']} {icon}{r['outcome']} "
+                   f"{_rap_r(float(r.get('result_r') or 0))} (cumul {_rap_r(s['curve'][i])})")
+        if detail:
+            ex = rap_exit_price(r)
+            out.append(f"   entrée {_fmt(r['entry'], dec)} · SL {_fmt(r['sl_initial'] if r.get('sl_initial') is not None else r['sl'], dec)}"
+                       f" · TP {_fmt(r['tp'], dec) if r.get('tp') is not None else '—'}"
+                       f" · sortie {_fmt(ex, dec) if ex is not None else '—'}")
+            out.append(f"   {RAP_STRATS.get(rap_strategy(r), '')} · {_rap_dt(rap_entry_ts(r))} → {_rap_dt(r['closed_ts'])} UTC"
+                       f" · {rap_session_of(rap_entry_ts(r))}")
+            if r.get("post_done") and r.get("post_mfe") is not None:
+                line = f"   après clôture : {r['post_mfe']:.{dec}f} pts favorables"
+                if r.get("post_tp_ts"):
+                    line += f" · TP atteint {(r['post_tp_ts'] - (r['closed_ts'] or 0)) / 60:.0f} min après"
+                out.append(line)
+    return _rap_cap("\n".join(out))
+
+
+def rap_view(view="glob", strat="all", per="all"):
+    """(texte, clavier) d'une vue du menu Rapports. Stratégie et période sont conservées d'une vue à l'autre."""
+    view = view if view in RAP_VIEWS else "glob"
+    strat = strat if strat in RAP_STRATS else "all"
+    per = per if per in RAP_PERIODS else "all"
+    d, w, mo = _period_starts()
+    since = {"all": None, "d": d, "w": w, "m": mo}[per]
+    rows = rap_load(since=since, strat=strat, ts="entry" if view == "ses" else "closed")
+    if view == "glob":
+        txt = rap_text_global(rows, strat, per)
+    elif view == "sym":
+        txt = rap_text_table(rows, lambda r: f"{r['symbol']} {r.get('timeframe') or '?'}", "💱 <b>PAR ACTIF</b> (actif · TF)", strat, per)
+    elif view == "tf":
+        txt = rap_text_table(rows, lambda r: r.get("timeframe") or "?", "⏱️ <b>PAR TIMEFRAME</b>", strat, per)
+    elif view == "ses":
+        txt = rap_text_table(rows, lambda r: rap_session_of(rap_entry_ts(r)), "🌍 <b>PAR SESSION</b> (heure d'entrée, UTC)", strat, per)
+    else:
+        txt = rap_text_history(rows, strat, per)
+    return txt, _rap_keyboard(view, strat, per)
+
+
+def _rap_keyboard(view="glob", strat="all", per="all"):
+    cb = lambda v, s=None, p=None: f"rap:v:{v}:{s or strat}:{p or per}"
+    vb = [{"text": ("✅ " if k == view else "") + lbl, "callback_data": cb(k)} for k, lbl in RAP_VIEWS.items()]
+    sb = [{"text": ("✅ " if k == strat else "") + lbl, "callback_data": cb(view, k)} for k, lbl in RAP_STRATS.items()]
+    pb = [{"text": ("✅ " if k == per else "") + lbl, "callback_data": cb(view, None, k)} for k, lbl in RAP_PERIODS.items()]
+    return _with_back({"inline_keyboard": [vb[:2], vb[2:4], vb[4:], sb[:4], sb[4:], pb,
+                                           [{"text": "⚙️ Paramètres", "callback_data": "rap:set"}]]})
+
+
+def _rap_set_text():
+    on = lambda b: "🟢 ON" if b else "🔴 OFF"
+    return ("⚙️ <b>RAPPORTS — PARAMÈTRES</b>\n\n"
+            f"Rapport automatique : {on(get_rap_auto())}  (interrupteur général)\n"
+            f"Rapport fin de session : {on(get_rap_session())}  (Asie · Londres · New York, à l'admin)\n"
+            f"Suivi après TP/SL : {on(get_rap_post())} · durée : <b>{RAP_POST_LBL[get_rap_post_dur()]}</b>\n"
+            f"Historique détaillé : {on(get_rap_detail())}\n\n"
+            "Le suivi après clôture ne change jamais le résultat réel d'un trade : il mesure seulement ce que le prix a fait ensuite.")
+
+
+def _rap_set_keyboard():
+    on = lambda b: "ON ✅" if b else "OFF"
+    cur = {"auto": get_rap_auto(), "session": get_rap_session(), "post": get_rap_post(), "detail": get_rap_detail()}
+    rows = [[{"text": f"{_RAP_TOGGLES[k][1]} : {on(cur[k])}", "callback_data": f"rap:t:{k}"}] for k in _RAP_TOGGLES]
+    rows.append([{"text": ("✅ " if get_rap_post_dur() == k else "") + RAP_POST_LBL[k], "callback_data": f"rap:d:{k}"}
+                 for k in RAP_POST_DURS])
+    rows.append([{"text": "🔙 Rapports", "callback_data": "rap:home"}])
+    return _with_back({"inline_keyboard": rows})
+
+
+def _rap_callback(cq, arg):
+    """Boutons « rap:… ». Retourne le message court affiché par Telegram."""
+    ack = ""
+    if arg == "home":
+        txt, kb = rap_view("glob")
+        _edit(cq, txt, kb)
+    elif arg.startswith("v:"):
+        p = (arg.split(":") + ["glob", "all", "all"])[1:4]
+        txt, kb = rap_view(*p)
+        _edit(cq, txt, kb)
+    elif arg == "set":
+        _edit(cq, _rap_set_text(), _rap_set_keyboard())
+    elif arg.startswith("t:") and arg[2:] in _RAP_TOGGLES:
+        key = _RAP_TOGGLES[arg[2:]][0]
+        new = not _get_bool_setting(key, True)
+        set_setting(key, "1" if new else "0")
+        ack = f"{_RAP_TOGGLES[arg[2:]][1]} : {'ON' if new else 'OFF'}"
+        _edit(cq, _rap_set_text(), _rap_set_keyboard())
+    elif arg.startswith("d:") and arg[2:] in RAP_POST_DURS:
+        set_setting("rap_post_dur", arg[2:])
+        ack = f"Suivi après clôture : {RAP_POST_LBL[arg[2:]]}"
+        _edit(cq, _rap_set_text(), _rap_set_keyboard())
+    return ack
+
+
+# --- suivi du prix après TP / SL --------------------------------------------------------------------------
+def rap_post_until(row):
+    """Fin du suivi d'un trade clôturé : durée choisie, ou fin de la session dans laquelle il s'est clôturé."""
+    ct, dur = int(row["closed_ts"]), get_rap_post_dur()
+    if dur == "SESSION":
+        name = rap_session_of(ct)
+        if name in RAP_SESSIONS:
+            return ct // 86400 * 86400 + rap_session_window(name)[1] * 3600
+        return ct + 7200
+    return ct + int(dur) * 60
+
+
+def rap_post_eval(row, candles, now=None):
+    """PUR : met à jour le mouvement favorable après clôture avec les bougies M1. Ne retourne que les colonnes post_* — jamais
+    outcome / result_r. Les bougies qui appartiennent encore à la bougie de clôture sont ignorées (clôture en cours de bougie)."""
+    now = time.time() if now is None else now
+    until = rap_post_until(row)
+    ref = rap_exit_price(row)
+    if ref is None:
+        return {"post_done": 1, "post_until": until}
+    side = 1 if row["side"] == "BUY" else -1
+    ct, tf = int(row["closed_ts"]), _rap_tf_sec(row)
+    start = ct + tf if ct % tf == 0 else ct   # closed_ts = ouverture de la bougie de clôture (suivi bougies) ou instant réel (MT5)
+    tp = row.get("tp")
+    mfe, mfe_ts, tp_ts = float(row.get("post_mfe") or 0.0), row.get("post_mfe_ts"), row.get("post_tp_ts")
+    for c in candles:
+        if c["t"] < start or c["t"] >= until:
+            continue
+        fav = (c["h"] - ref) if side == 1 else (ref - c["l"])
+        if fav > mfe:
+            mfe, mfe_ts = fav, c["t"]
+        if tp_ts is None and row.get("outcome") != "TP" and tp is not None and \
+                ((side == 1 and c["h"] >= tp) or (side == -1 and c["l"] <= tp)):
+            tp_ts = c["t"]
+    out = {"post_mfe": mfe, "post_mfe_ts": mfe_ts, "post_tp_ts": tp_ts, "post_until": until}
+    if row.get("close_price") is None:
+        out["close_price"] = ref
+    if now >= until + 60:
+        out["post_done"] = 1
+    return out
+
+
+_rap_post_last = {}   # actif -> instant du dernier appel réseau du suivi
+
+
+def rap_post_update_all(now=None):
+    """Un passage du suivi : lit les bougies M1 des actifs qui ont des trades à suivre et met la base à jour. Retourne le nombre de
+    trades mis à jour. Suivi OFF : aucun appel réseau. Seuls les trades clôturés APRÈS l'activation de la fonction sont suivis."""
+    if not get_rap_post():
+        return 0
+    now = time.time() if now is None else now
+    since = get_meta("rap_post_since")
+    if since is None:
+        set_meta("rap_post_since", int(now))
+        since = int(now)
+    rows = [dict(r) for r in _q("SELECT * FROM trades WHERE status='CLOSED' AND outcome IN ('TP','SL','BE') "
+                                "AND closed_ts IS NOT NULL AND closed_ts>=? AND COALESCE(post_done,0)=0 ORDER BY id",
+                                (int(float(since)),)).fetchall()]
+    n, by_sym = 0, {}
+    for r in rows:
+        by_sym.setdefault(r["symbol"], []).append(r)
+    for sym, trs in by_sym.items():
+        if now - _rap_post_last.get(sym, 0.0) < 55:
+            continue
+        _rap_post_last[sym] = now
+        try:
+            candles = get_candles(sym, minutes=1) or []
+        except Exception as e:
+            print(f"[rapports] suivi après clôture {sym} : bougies indisponibles ({type(e).__name__})")
+            continue
+        for r in trs:
+            if now - int(r["closed_ts"]) > (CANDLES_LIMIT - 10) * 60 and r.get("post_mfe") is None:
+                update_trade(r["id"], post_done=1, post_until=rap_post_until(r))   # trop ancien : les bougies ne remontent plus jusque-là
+                continue
+            update_trade(r["id"], **rap_post_eval(r, candles, now))
+            n += 1
+    return n
+
+
+# --- rapports de fin de session ----------------------------------------------------------------------------
+def rap_session_report(name, day0):
+    """Texte du rapport d'une session (heure d'entrée des trades, UTC). None si aucun trade clôturé."""
+    h0, h1 = rap_session_window(name)
+    a, b = day0 + h0 * 3600, day0 + h1 * 3600
+    rows = rap_load(since=a, until=b, ts="entry")
+    if not rows:
+        return None
+    s = rap_stats(rows)
+    still_open = _q("SELECT COUNT(*) n FROM trades WHERE status IN ('OPEN','PENDING') AND COALESCE(filled_ts, opened_ts)>=? "
+                    "AND COALESCE(filled_ts, opened_ts)<?", (a, b)).fetchone()["n"]
+    usd = sum(float(r["pnl_usd"]) if r.get("pnl_usd") is not None else float(r.get("result_r") or 0) * float(r.get("risk_usd") or 0)
+              for r in s["rows"])
+    by = lambda keyfn: {k: rap_stats(v) for k, v in
+                        {kk: [r for r in s["rows"] if keyfn(r) == kk] for kk in {keyfn(r) for r in s["rows"]}}.items()}
+    sym, tf = by(lambda r: r["symbol"]), by(lambda r: r.get("timeframe") or "?")
+    best = lambda d: max(d.items(), key=lambda kv: kv[1]["rr"])
+    worst = lambda d: min(d.items(), key=lambda kv: kv[1]["rr"])
+    out = [f"🌍 <b>RAPPORT SESSION {name}</b> — {datetime.fromtimestamp(day0, timezone.utc).strftime('%d/%m/%Y')} "
+           f"({h0:02d}h–{h1:02d}h UTC)", "",
+           f"Trades clôturés : <b>{s['n']}</b>" + (f" (+ {still_open} encore ouvert(s))" if still_open else ""),
+           f"✅ TP {s['tp']} · ❌ SL {s['sl']} · ➖ BE {s['be']} · Win Rate <b>{_rap_wr(s)}</b>",
+           f"RR cumulé <b>{_rap_r(s['rr'])}</b> · gains {_rap_r(s['gross_win'])} · pertes {_rap_r(-s['gross_loss'])} "
+           f"· P&L {usd:+.2f} $",
+           f"Série de SL max : {s['max_sl']}"]
+    if sym:
+        out.append(f"🥇 Meilleur actif : {best(sym)[0]} ({_rap_r(best(sym)[1]['rr'])})"
+                   + (f" · 🔻 pire : {worst(sym)[0]} ({_rap_r(worst(sym)[1]['rr'])})" if len(sym) > 1 else ""))
+    if tf:
+        out.append(f"⏱ Meilleur timeframe : {best(tf)[0]} ({_rap_r(best(tf)[1]['rr'])})")
+    out += [""] + rap_post_lines(rap_post_stats(s["rows"]))
+    return "\n".join(out)
+
+
+def rap_check_sessions(now=None):
+    """Envoie à l'admin le rapport de chaque session qui vient de se terminer (une seule fois par session et par jour : verrou
+    atomique, même après un redémarrage). Retourne le nombre de rapports envoyés. Désactivable : Rapport automatique / fin de session."""
+    if not (get_rap_auto() and get_rap_session()):
+        return 0
+    now = time.time() if now is None else now
+    day = int(now // 86400 * 86400)
+    sent = 0
+    for d0 in (day - 86400, day):
+        for name in RAP_SESSIONS:
+            end = d0 + rap_session_window(name)[1] * 3600
+            if not (end <= now <= end + RAP_END_GRACE_SEC):
+                continue
+            if not claim_once(f"rap_sess:{d0}:{name}"):
+                continue
+            txt = rap_session_report(name, d0)
+            if txt:
+                to_admin(_rap_cap(txt))
+                sent += 1
+    return sent
+
+
+_rap_started = []
+
+
+def start_rapports():
+    """Démarre (une seule fois) la boucle des rapports : suivi après clôture + rapports de fin de session. Sans effet réseau quand
+    rien n'est à suivre."""
+    if _rap_started:
+        return
+    if get_meta("rap_post_since") is None:
+        set_meta("rap_post_since", int(time.time()))
+
+    def run():
+        while True:
+            for fn in (rap_post_update_all, rap_check_sessions):
+                try:
+                    fn()
+                except Exception:
+                    print(f"[rapports] {fn.__name__} : erreur (ignorée)")
+                    traceback.print_exc(limit=-3)
+            time.sleep(30)
+    t = threading.Thread(target=run, daemon=True, name="rapports")
+    _rap_started.append(t)
+    t.start()
+
+
 def main():
     print(f"AlphaBot BOS + CHoCH — Gold & BTC ({TF_LABEL})")
     print(f"Timeframe {TF_LABEL} — source : {_TF_SOURCE} | TIMEFRAME vu par le process : {os.getenv('TIMEFRAME')!r}")
@@ -9176,6 +9801,7 @@ def main():
     start_polling()
     start_metaapi_background()   # connexion MT5 persistante en arrière-plan, indépendante des signaux M1
     start_qmlg_alerts()          # alertes de réaction QML GAGNANT (inactives tant que tu n'as pas activé le bouton 🔔)
+    start_rapports()             # suivi du prix après TP/SL + rapports de fin de session (réglables dans 📊 Rapports ⚙️)
     ok_grp, msg_grp = check_group()
     print(f"[groupe] {msg_grp}")
     if not ok_grp and TELEGRAM_TOKEN:
@@ -11674,6 +12300,7 @@ class TestQmlGagnantAlertes(unittest.TestCase):
     def setUp(self):
         self._old = {k: _E.get_setting(k) for k in self._KEYS}
         _E._q("DELETE FROM settings WHERE key IN ('qmlg_alerts','qmlg_alert_on','qmlg_alert_tfs')", commit=True)
+        _E._q("DELETE FROM meta WHERE key LIKE 'qmlg_claim:%' OR key LIKE 'qmlg_zone_done:%'", commit=True)   # verrous anti-doublon
         self._saved = (_E.get_candles, _E.to_admin, _E.send, _E.qmlg_scan, _E.to_group_media, _E._qmlg_alert_chart,
                        _E.CHAT_ID_GROUPE, _E.QMLG_ALERT_TO_GROUP, _E._qmlg_scan_one, _E.qmlg_alert_symbols)
         _E.set_risk(10)
@@ -11853,6 +12480,82 @@ class TestQmlGagnantAlertes(unittest.TestCase):
         self.assertEqual(io["media"], [])
         self.assertEqual(len(io["admin"]), 1)
         self.assertIn("lot impossible", io["admin"][0])
+
+    def test_meme_reaction_jamais_deux_fois(self):
+        """Même signal livré 2 fois (2 threads / 2 passages) : UN seul message ; la zone n'est jamais ré-armée ; erreur = 1 seule fois."""
+        io = self._mock_io()
+        t, cs = self._fresh_candles()
+        _E.get_candles = lambda symbol, minutes=None, count=None: list(cs)
+        _E._qmlg_alerts_save({"k": self._alert(last_t=t[0] - 900)})
+        rec = self._rec(tf=15)
+        a = self._alert(last_t=t[0] - 900, key=_E.qmlg_alert_key(rec["symbol"], rec["tf"], rec["zone"]))
+        _, evs = _E.qmlg_alert_eval(a, cs)
+        ev = evs[0]
+        self.assertTrue(_E.qmlg_alert_deliver(ev))
+        n = len(io["send"])
+        self.assertFalse(_E.qmlg_alert_deliver(ev), "2e livraison du même signal : refusée")
+        self.assertEqual(len(io["send"]), n, "aucun 2e message (admin ni groupe)")
+        # la zone consommée n'est pas ré-armée au scan suivant
+        placed = _E.qmlg_place_alerts({"formations": [rec]})
+        self.assertEqual(placed["placed"], 0, "zone déjà passée par sa réaction : pas de nouvelle alerte")
+        # lot impossible : l'erreur admin ne part qu'une fois pour une même réaction
+        _E.set_risk(0.01)
+        io["admin"].clear()
+        _E._q("DELETE FROM trades WHERE kind='QMLG'", commit=True)
+        _E._q("DELETE FROM meta WHERE key LIKE 'qmlg_%:%'", commit=True)
+        _E.qmlg_alert_deliver(ev)
+        _E.qmlg_alert_deliver(ev)
+        _E.qmlg_alert_deliver(ev)
+        self.assertEqual(len(io["admin"]), 1, "erreur « lot impossible » : un seul message")
+
+    def test_atr_du_sl_reglable(self):
+        _E._q("DELETE FROM settings WHERE key='qmlg_sl_atr'", commit=True)
+        try:
+            base = _E.QMLG_SL_BUFFER_ATR
+            self.assertEqual(_E.get_qmlg_sl_atr(), 0.0 if _E.QMLG_SL_MODE == "EXTREME" else base, "sans réglage : valeur d'origine")
+            _E.set_qmlg_sl_atr(1.3)
+            self.assertEqual(_E.get_qmlg_sl_atr(), 1.3)
+            _E.handle_command("/qmlgatr 1,5")
+            self.assertEqual(_E.get_qmlg_sl_atr(), 1.5, "saisie manuelle (virgule acceptée)")
+            self.assertIn("invalide", _E.handle_command("/qmlgatr 99")[0])
+            self.assertEqual(_E.get_qmlg_sl_atr(), 1.5, "valeur refusée : réglage inchangé")
+            _E.set_qmlg_sl_atr(1.3)
+            kb = str(_E._qmlg_keyboard())
+            self.assertIn("qmlg:atr:1.2", kb)
+            self.assertIn("qmlg:atr:man", kb)
+            self.assertIn("ATR du SL", _E._qmlg_menu_text())
+            _E.set_qmlg_sl_atr(None)
+            self.assertEqual(_E.get_qmlg_sl_atr(), 0.0 if _E.QMLG_SL_MODE == "EXTREME" else base)
+        finally:
+            _E._q("DELETE FROM settings WHERE key='qmlg_sl_atr'", commit=True)
+
+    def test_claim_once_et_add_trade_once(self):
+        self.assertTrue(_E.claim_once("test_claim_x"))
+        self.assertFalse(_E.claim_once("test_claim_x"))
+        _E._q("DELETE FROM meta WHERE key='test_claim_x'", commit=True)
+        kw = dict(status="OPEN", signal_key="t-once", symbol="XAUUSD", side="BUY", kind="QMLG", entry=1.0, sl=0.5, tp=2.0)
+        try:
+            self.assertIsNotNone(_E.add_trade_once(**kw))
+            self.assertIsNone(_E.add_trade_once(**kw), "même signal_key : None, jamais d'exception ni de 2e envoi")
+        finally:
+            _E._q("DELETE FROM trades WHERE signal_key='t-once'", commit=True)
+
+    def test_timeout_telegram_pas_de_renvoi(self):
+        """Réponse Telegram perdue (read timeout) : le message est considéré parti -> pas de renvoi, pas de repli photo -> texte."""
+        saved = _E.requests.post
+        calls = []
+
+        def boom(*a, **k):
+            calls.append(a[0])
+            raise _E.requests.exceptions.ReadTimeout("lost")
+        _E.requests.post, tok = boom, _E.TELEGRAM_TOKEN
+        _E.TELEGRAM_TOKEN = tok or "x"
+        try:
+            res = _E.send("-100", "signal")
+            self.assertTrue(_E._delivered("-100", res))
+            self.assertEqual(len(calls), 1, "un seul appel : aucun renvoi")
+        finally:
+            _E.requests.post, _E.TELEGRAM_TOKEN = saved, tok
 
     def test_groupe_coupe_admin_seulement(self):
         io = self._mock_io()
@@ -12188,7 +12891,7 @@ def _selftest():
     suite, loader = unittest.TestSuite(), unittest.TestLoader()
     for cls in (TestRetracement, TestContinuation, TestInvalidationHTF, TestChop, TestGetExtTf,
                 TestLiquiditePure, TestM1NeDecidePasSeul, TestLogs, TestEntreeM5, TestNonRegression, TestVraiCRT, TestVcrtTf, TestVcrtTp,
-                TestHtfM15, TestBE, TestEntreeOBFVG, TestSLTPCRT, TestSignauxSimultanes, TestLectureExtInt, TestModifyPositionGardeSLTP, TestBEDoubleVerif, TestClientId, TestLogVolumeReel, TestRiskGateUniversel, TestFiltresQualite, TestActifsEtEntrees, TestAjoutsNewsStopUS30, TestQmlSansLimiteAge, TestQmlMemoireEtHistoriqueProfond, TestSetupEngineEntreeEtPause, TestMoteurSmc, TestQmlGagnant, TestComputeTrade, TestQmlGagnantBoutons, TestQmlGagnantHtfEtRegles, TestQmlGagnantAlertes, TestFibtrendBosChoch, TestOrdresMt5EtStickers, TestVcrtEntry, TestEtiquettesStrategies, TestNas100Aave):
+                TestHtfM15, TestBE, TestEntreeOBFVG, TestSLTPCRT, TestSignauxSimultanes, TestLectureExtInt, TestModifyPositionGardeSLTP, TestBEDoubleVerif, TestClientId, TestLogVolumeReel, TestRiskGateUniversel, TestFiltresQualite, TestActifsEtEntrees, TestAjoutsNewsStopUS30, TestQmlSansLimiteAge, TestQmlMemoireEtHistoriqueProfond, TestSetupEngineEntreeEtPause, TestMoteurSmc, TestQmlGagnant, TestComputeTrade, TestQmlGagnantBoutons, TestQmlGagnantHtfEtRegles, TestQmlGagnantAlertes, TestFibtrendBosChoch, TestOrdresMt5EtStickers, TestVcrtEntry, TestEtiquettesStrategies, TestNas100Aave, TestRapports):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -14453,6 +15156,30 @@ def get_qmlg_tp_rr():
     return v if v > 0 else None
 
 
+QMLG_ATR_CHOICES = (0.5, 1.0, 1.2, 1.5, 2.0)   # multiplicateurs ATR proposés pour le SL (saisie libre possible : /qmlgatr 1.3)
+
+
+def get_qmlg_sl_atr():
+    """Multiplicateur ATR du SL de QML GAGNANT (clé « qmlg_sl_atr ») : SL = extrême du QML (sweep) -/+ ATR x ce multiplicateur.
+    Choisi par bouton ou écrit à la main (/qmlgatr 1.3). Sans réglage : valeur d'origine (QMLG_SL_BUFFER_ATR, ou 0 si QMLG_SL_MODE=EXTREME)."""
+    default = 0.0 if QMLG_SL_MODE == "EXTREME" else QMLG_SL_BUFFER_ATR
+    raw = get_setting("qmlg_sl_atr", None)
+    if raw in (None, ""):
+        return default
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return v if 0 <= v <= 10 else default
+
+
+def set_qmlg_sl_atr(v):
+    """Enregistre le multiplicateur (None = valeur d'origine). Les alertes déjà posées gardent l'ancien SL : on les efface, elles
+    seront reposées au prochain scan avec le nouveau SL. Ne touche pas aux trades déjà ouverts."""
+    set_setting("qmlg_sl_atr", "" if v is None else repr(float(v)))
+    qmlg_alerts_clear()
+
+
 def get_qmlg_be_on():
     """BE de QML GAGNANT activé ? (clé « qmlg_be_on »). ON par défaut. N'affecte que QML GAGNANT : /be et les autres stratégies ne changent pas."""
     return _get_bool_setting("qmlg_be_on", QMLG_BE_DEFAULT)
@@ -14631,7 +15358,7 @@ def compute_trade(qml, structure=None, entry_price=None):
     anchor = min(far, head) if buy else max(far, head)   # le plus extrême entre la tête (sweep) et le bord lointain
     if entry_price is not None:                      # entrée directe : à la clôture de la bougie de rejet
         entry, t["order"] = float(entry_price), "DIRECT"
-    buf = (atr or 0.0) * QMLG_SL_BUFFER_ATR if QMLG_SL_MODE != "EXTREME" else 0.0
+    buf = (atr or 0.0) * get_qmlg_sl_atr()           # marge ATR (réglable depuis le menu QML GAGNANT) derrière le sweep
     sl = anchor - buf if buy else anchor + buf       # SL toujours DERRIÈRE le sweep
     t["sl_mode"] = "SWEEP+BUFFER" if buf else "SWEEP"
     risk = (entry - sl) if buy else (sl - entry)
@@ -14864,7 +15591,7 @@ def qmlg_scan(symbols=None, tfs=None):
                 errors.append({"symbol": sym, "tf": tf, "error": f"{type(e).__name__}: {e}"})
     data = {"generated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"), "generated_ts": time.time(),
             "markets": symbols, "tfs": tfs,
-            "params": {"min_rr": QMLG_MIN_RR, "sl_mode": QMLG_SL_MODE, "sl_buffer_atr": QMLG_SL_BUFFER_ATR,
+            "params": {"min_rr": QMLG_MIN_RR, "sl_mode": QMLG_SL_MODE, "sl_buffer_atr": get_qmlg_sl_atr(),
                        "fractal_n": QMLG_FRACTAL_N, "history_bars": QMLG_HISTORY_BARS},
             "n_formations": len(forms), "n_valid": sum(1 for f in forms if f["validation"]["valid"]),
             "formations": forms, "errors": errors}
@@ -14936,7 +15663,7 @@ def qmlg_place_alerts(data):
         store = _qmlg_alerts_load()
         for f in qmlg_pending_limits(data):
             key = qmlg_alert_key(f["symbol"], f["tf"], f["zone"])
-            if key in store:
+            if key in store or get_meta(f"qmlg_zone_done:{key}"):   # déjà armée, ou zone déjà passée par sa réaction
                 existing += 1
                 continue
             p = f["plan"]
@@ -15190,8 +15917,9 @@ def qmlg_alert_deliver(ev):
         print(f"[qmlg-alertes] {sym} {_tf_lbl(a['tf'])} : réaction ignorée (TF non coché)")
         return False
     key = f"QMLG:{a['key']}:{ev['t']}"
-    if signal_exists(key):   # déjà livrée (anti-doublon)
+    if signal_exists(key) or not claim_once(f"qmlg_claim:{key}"):   # déjà livrée / en cours (anti-doublon ATOMIQUE, avant tout envoi)
         return False
+    set_meta(f"qmlg_zone_done:{a['key']}", 1)   # cette zone a eu sa réaction : plus jamais ré-armée (ni 2e signal, ni 2e erreur)
     li = calc_lot(sym, get_risk(), ev["risk"], price=ev["close"])
     if li["lot"] <= 0:
         why = li.get("rejected_reason") or "lot invalide (risque ou distance SL)"
@@ -15212,8 +15940,9 @@ def qmlg_alert_deliver(ev):
         traceback.print_exc(limit=-3)
     send(CHAT_ID_ADMIN, caption, photo=path)
     if QMLG_ALERT_TO_GROUP and CHAT_ID_GROUPE:
+        trade_id = None
         try:
-            trade_id = add_trade(
+            trade_id = add_trade_once(
                 status="OPEN", order_type="DIRECT", placed_ts=ev["t"], ref_price=ev["close"],
                 sent_admin=1, sent_group=0,   # sent_group passe à 1 quand Telegram a confirmé (sinon renvoi automatique)
                 signal_key=key, symbol=sym, side="BUY" if buy else "SELL", kind="QMLG", timeframe=_tf_lbl(a["tf"]),
@@ -15221,11 +15950,14 @@ def qmlg_alert_deliver(ev):
                 risk_usd=li["real_risk"], lot=li["lot"], leverage=get_leverage(), opened_ts=now_ts(),
                 last_ts=ev["t"] + a["tf"] * 60 - 1,   # le suivi commence APRÈS la clôture de la bougie de réaction
                 exec_status=None, part_cfg=None)
+            if trade_id is None:   # déjà enregistré ailleurs : rien de plus à envoyer
+                return False
             _deliver_signal(trade_id, sym, admin_txt="", group_txt=caption, chart=path)
         except Exception:
             traceback.print_exc(limit=-3)
-            to_admin(f"⚠️ {sym} {_tf_lbl(a['tf'])} : suivi BE / TP / SL non enregistré — le signal part quand même au groupe.")
-            to_group(caption, photo=path)
+            if trade_id is None:   # échec AVANT l'enregistrement seulement ; sinon _deliver_signal gère déjà l'envoi / le renvoi
+                to_admin(f"⚠️ {sym} {_tf_lbl(a['tf'])} : suivi BE / TP / SL non enregistré — le signal part quand même au groupe.")
+                to_group(caption, photo=path)
         try:
             to_group_media("BUY" if buy else "SELL", n=MEDIA_ENTRY_COUNT)   # stickers ACHAT / VENTE (comme à chaque entrée)
         except Exception:
@@ -15479,6 +16211,7 @@ def _qmlg_menu_text():
             f"🔒 <b>BE</b> : {'🟢 ON' if get_qmlg_be_on() else '🔴 OFF'} (SL → entrée à RR{get_be_rr():g}) · SL toujours derrière le sweep\n"
             f"📈 <b>Biais H1</b> : {'🟢 ON (QML contre le biais ignorés)' if get_qmlg_htf_on() else '🔴 OFF (aucun filtre de tendance)'}\n"
             f"🎯 <b>TP</b> : {'AUTO (prochaines liquidités)' if get_qmlg_tp_rr() is None else 'FIXE RR%g (pas de TP2)' % get_qmlg_tp_rr()}\n"
+            f"📏 <b>ATR du SL</b> : ×{get_qmlg_sl_atr():g} (SL = extrême du QML ∓ ATR × {get_qmlg_sl_atr():g}) · écris /qmlgatr 1.3 pour une valeur libre\n"
             f"C'est toi qui l'actives. Elle alerte seulement sur une RÉACTION dans une zone QML (avalement ou pin bar), pas quand le prix "
             f"y entre. Entrée, SL, TP1 / TP2 (RR), BE, lot, image et stickers partent au groupe, puis RR / BE / TP / SL en réponse. "
             f"Seuls les TF cochés ci-dessous sont scannés (chaque TF à chaque clôture de bougie : M1 = 1 min, M5 = 5 min, M15 = 15 min).\n\n"
@@ -15496,6 +16229,8 @@ def _qmlg_keyboard():
          {"text": f"📈 Biais H1 : {'ON ✅' if get_qmlg_htf_on() else 'OFF'}", "callback_data": "qmlg:htf"}],
         [{"text": f"{'✅ ' if get_qmlg_tp_rr() is None else ''}TP auto", "callback_data": "qmlg:tp:auto"}]
         + [{"text": f"{'✅ ' if get_qmlg_tp_rr() == float(r) else ''}RR{r}", "callback_data": f"qmlg:tp:{r}"} for r in QMLG_TP_CHOICES],
+        [{"text": f"{'✅ ' if abs(get_qmlg_sl_atr() - r) < 1e-9 else ''}ATR×{r:g}", "callback_data": f"qmlg:atr:{r:g}"} for r in QMLG_ATR_CHOICES]
+        + [{"text": "✍️ ATR manuel", "callback_data": "qmlg:atr:man"}],
         [{"text": f"{'✅ ' if t in tfs else ''}{_tf_lbl(t)}", "callback_data": f"qmlg:tf:{t}"} for t in QMLG_ALERT_TF_CHOICES],
         [{"text": "🔍 Analyse", "callback_data": "qmlg:analyse"}],
         [{"text": "⏳ Ordre limite", "callback_data": "qmlg:limit"}, {"text": "⚡ Entrée directe", "callback_data": "qmlg:direct"}],
@@ -15568,6 +16303,19 @@ def _qmlg_callback(cq, arg):
         elif v.isdigit() and int(v) in QMLG_TP_CHOICES:
             set_setting("qmlg_tp_rr", str(float(v)))
             toast = f"TP fixe : RR{v}"
+    elif arg.startswith("atr:"):   # 📏 ATR du SL : valeur proposée, ou « manuel » (on explique la commande)
+        v = arg[4:]
+        if v == "man":
+            send(cq["message"]["chat"]["id"], "✍️ Écris le multiplicateur ATR du SL, par exemple :\n<code>/qmlgatr 1.3</code>\n"
+                 f"(0 à 10 · <code>/qmlgatr auto</code> = valeur d'origine ×{(0.0 if QMLG_SL_MODE == 'EXTREME' else QMLG_SL_BUFFER_ATR):g}). "
+                 "SL = extrême du QML (sweep) ∓ ATR × multiplicateur ; ne touche que les NOUVEAUX signaux.")
+            toast = "Écris /qmlgatr 1.3"
+        else:
+            try:
+                set_qmlg_sl_atr(float(v))
+                toast = f"ATR du SL : ×{float(v):g}"
+            except ValueError:
+                toast = "Valeur invalide"
     elif arg.startswith("tf:") and arg[3:].isdigit():
         tfs = toggle_qmlg_alert_tf(int(arg[3:]))
         toast = "TF : " + ", ".join(_tf_lbl(t) for t in tfs)
@@ -17021,10 +17769,188 @@ class TestNas100Aave(unittest.TestCase):
         self.assertIn("ana:tech:AAVE", str(_E._analyse_symbol_keyboard("AAVEUSD")))
 
 
+class TestRapports(unittest.TestCase):
+    """Statistiques / rapports : WR = TP/(TP+SL), RR cumulé, séries, jamais de trade compté deux fois, suivi après clôture
+    (n'altère jamais le résultat réel), rapport de session envoyé une seule fois, réglages ON/OFF."""
+    _KEYS = ("rap_auto", "rap_session", "rap_post", "rap_detail", "rap_post_dur")
+    D0 = 1_700_000_000 // 86400 * 86400   # un jour UTC fixe
+
+    def setUp(self):
+        self._old = {k: _E.get_setting(k) for k in self._KEYS}
+        self._saved = (_E.to_admin, _E.get_candles, _E._edit)
+        _E._q("DELETE FROM meta WHERE key LIKE 'rap_sess:%'", commit=True)
+        _E._q("DELETE FROM trades WHERE signal_key LIKE 'rap-t-%'", commit=True)
+
+    def tearDown(self):
+        _E.to_admin, _E.get_candles, _E._edit = self._saved
+        _E._q("DELETE FROM trades WHERE signal_key LIKE 'rap-t-%'", commit=True)
+        _E._q("DELETE FROM meta WHERE key LIKE 'rap_sess:%'", commit=True)
+        for k, v in self._old.items():
+            if v is None:
+                _E._q("DELETE FROM settings WHERE key=?", (k,), commit=True)
+            else:
+                _E.set_setting(k, v)
+
+    @staticmethod
+    def _row(i, outcome, r, **kw):
+        return dict({"id": i, "outcome": outcome, "result_r": r, "closed_ts": 1000 + i, "side": "SELL", "entry": 4150.0,
+                     "sl_initial": 4155.0, "sl": 4155.0, "tp": 4140.0, "symbol": "XAUUSD", "timeframe": "M1", "kind": "QMLG",
+                     "signal_key": f"rap-t-{i}"}, **kw)
+
+    def _db(self, i, outcome, r, opened, closed, **kw):
+        _E.add_trade(status="CLOSED", outcome=outcome, result_r=r, symbol="XAUUSD", side="SELL", kind="QMLG", timeframe="M1",
+                     signal_key=f"rap-t-{i}", entry=4150.0, sl=4155.0, sl_initial=4155.0, tp=4140.0, risk_usd=10.0, lot=0.1,
+                     pnl_usd=r * 10.0, opened_ts=opened, filled_ts=opened, closed_ts=closed, **kw)
+
+    def test_sequence_du_cahier_des_charges(self):
+        rows = [self._row(i + 1, o, r) for i, (o, r) in enumerate(
+            [("TP", 2), ("SL", -1), ("SL", -1), ("SL", -1), ("TP", 3), ("TP", 2)])]
+        s = _E.rap_stats(rows)
+        self.assertEqual(s["curve"], [2, 1, 0, -1, 2, 4])
+        self.assertEqual((s["tp"], s["sl"], s["be"], s["n"]), (3, 3, 0, 6))
+        self.assertAlmostEqual(s["wr"], 50.0)                       # TP / (TP + SL)
+        self.assertEqual((s["max_sl"], s["cur_sl"], s["max_tp"], s["cur_tp"]), (3, 0, 2, 2))
+        self.assertAlmostEqual(s["gross_win"], 7.0)
+        self.assertAlmostEqual(s["gross_loss"], 3.0)
+        self.assertAlmostEqual(s["pf"], 7 / 3)
+
+    def test_be_a_part_et_jamais_deux_fois(self):
+        rows = [self._row(1, "SL", -1), self._row(2, "BE", 0), self._row(3, "SL", -1), self._row(3, "SL", -1)]   # #3 en double
+        s = _E.rap_stats(rows)
+        self.assertEqual((s["n"], s["sl"], s["be"]), (3, 2, 1), "le même trade n'est compté qu'une fois")
+        self.assertEqual(s["max_sl"], 1, "un BE interrompt la série de SL")
+        self.assertAlmostEqual(s["wr"], 0.0)
+        self.assertIsNone(_E.rap_stats([self._row(1, "BE", 0)])["wr"], "sans TP ni SL : WR indéfini, pas de division par zéro")
+
+    def test_sessions_utc(self):
+        h = lambda x: self.D0 + x * 3600
+        self.assertEqual([_E.rap_session_of(h(x)) for x in (3, 9, 14, 22)], ["ASIE", "LONDRES", "NEW YORK", "HORS SESSION"])
+
+    def test_suivi_apres_sl_exemple_du_cahier(self):
+        """SELL entrée 4150, SL 4155, TP 4140, SL touché ; le prix descend ensuite à 4135 : 20 points favorables, TP finalement atteint."""
+        _E.set_setting("rap_post_dur", "120")
+        ct = self.D0 + 3600
+        row = self._row(1, "SL", -1.0, closed_ts=ct, timeframe="M1")
+        c = lambda t, h, l: {"t": t, "o": h, "h": h, "l": l, "c": l}
+        candles = [c(ct, 4150, 4120),            # bougie de clôture elle-même : ignorée
+                   c(ct + 60, 4156, 4150), c(ct + 12 * 60, 4146, 4135), c(ct + 30 * 60, 4140, 4136)]
+        out = _E.rap_post_eval(row, candles, now=ct + 600)
+        self.assertAlmostEqual(out["post_mfe"], 20.0)                      # 4155 - 4135
+        self.assertEqual(out["post_tp_ts"], ct + 12 * 60, "le TP (4140) aurait été touché 12 min après")
+        self.assertNotIn("post_done", out, "durée pas écoulée : le suivi continue")
+        self.assertNotIn("outcome", out)
+        self.assertNotIn("result_r", out)
+        self.assertEqual(_E.rap_post_eval(row, candles, now=ct + 7200 + 61)["post_done"], 1)
+
+    def test_suivi_ignore_apres_la_duree(self):
+        _E.set_setting("rap_post_dur", "30")
+        ct = self.D0 + 3600
+        row = self._row(1, "SL", -1.0, closed_ts=ct)
+        late = {"t": ct + 40 * 60, "o": 4100, "h": 4101, "l": 4100, "c": 4100}   # après 30 min : hors suivi
+        self.assertAlmostEqual(_E.rap_post_eval(row, [late], now=ct + 60)["post_mfe"], 0.0)
+
+    def test_conseil_sl_exige_un_echantillon(self):
+        self.assertIn("insuffisant", _E.rap_sl_advice({"sl_n": 4, "sl_tp_after": 4}))
+        self.assertIn("trop serré", _E.rap_sl_advice({"sl_n": 20, "sl_tp_after": 10}))
+        self.assertIn("cohérent", _E.rap_sl_advice({"sl_n": 20, "sl_tp_after": 2}))
+        self.assertIn("zone grise", _E.rap_sl_advice({"sl_n": 20, "sl_tp_after": 6}))
+
+    def test_vues_et_filtres(self):
+        self._db(1, "TP", 2.0, self.D0 + 8 * 3600, self.D0 + 9 * 3600)
+        self._db(2, "SL", -1.0, self.D0 + 9 * 3600, self.D0 + 10 * 3600)
+        for v in _E.RAP_VIEWS:
+            txt, kb = _E.rap_view(v)
+            self.assertTrue(txt)
+            self.assertIn("rap:set", str(kb))
+        txt, _ = _E.rap_view("glob")
+        self.assertIn("Win Rate", txt)
+        self.assertIn("50.0 %", txt)
+        self.assertIn("+1.00R", txt, "RR cumulé 2 - 1")
+        txt, _ = _E.rap_view("glob", "FT")
+        self.assertIn("Aucun trade", txt, "filtre stratégie : QML GAGNANT seulement dans la base de test")
+        self.assertIn("QML GAGNANT", _E.rap_view("glob", "QMLG")[0])
+        self.assertIn("LONDRES", _E.rap_view("ses")[0])
+        self.assertIn("rap:v:tf:", str(_E.rap_view("glob")[1]))
+
+    def test_historique_detaille_ou_compact(self):
+        self._db(1, "SL", -1.0, self.D0 + 8 * 3600, self.D0 + 9 * 3600)
+        self.assertIn("entrée", _E.rap_text_history(_E.rap_load(), detail=True))
+        self.assertNotIn("entrée", _E.rap_text_history(_E.rap_load(), detail=False))
+
+    def test_commande_et_menu(self):
+        self.assertIn("RAPPORT", _E.handle_command("/rapport")[0])
+        self.assertIn("rap:home", str(_E._menu_keyboard()))
+
+    def test_reglages_on_off(self):
+        sent = []
+        _E._edit = lambda cq, txt, kb: sent.append(txt)
+        cq = {"message": {"chat": {"id": 1}, "message_id": 1}}
+        before = _E.get_rap_post()
+        _E._rap_callback(cq, "t:post")
+        self.assertEqual(_E.get_rap_post(), not before)
+        _E._rap_callback(cq, "d:240")
+        self.assertEqual(_E.get_rap_post_dur(), "240")
+        _E._rap_callback(cq, "d:bidon")
+        self.assertEqual(_E.get_rap_post_dur(), "240", "durée inconnue refusée")
+        self.assertTrue(sent)
+
+    def test_rapport_de_session_une_seule_fois(self):
+        msgs = []
+        _E.to_admin = lambda txt, **kw: msgs.append(txt)
+        self._db(1, "TP", 2.0, self.D0 + 3 * 3600, self.D0 + 4 * 3600)        # entrée en session ASIE
+        self._db(2, "SL", -1.0, self.D0 + 4 * 3600, self.D0 + 5 * 3600)
+        now = self.D0 + 7 * 3600 + 120                                         # juste après la fin de l'ASIE
+        self.assertEqual(_E.rap_check_sessions(now), 1)
+        self.assertEqual(_E.rap_check_sessions(now), 0, "même session, même jour : jamais deux fois")
+        self.assertEqual(_E.rap_check_sessions(now + 600), 0)
+        self.assertEqual(len(msgs), 1)
+        self.assertIn("SESSION ASIE", msgs[0])
+        self.assertIn("Win Rate", msgs[0])
+        self.assertIn("+1.00R", msgs[0])
+
+    def test_rapport_de_session_desactivable(self):
+        msgs = []
+        _E.to_admin = lambda txt, **kw: msgs.append(txt)
+        self._db(1, "TP", 2.0, self.D0 + 3 * 3600, self.D0 + 4 * 3600)
+        now = self.D0 + 7 * 3600 + 120
+        _E.set_setting("rap_session", "0")
+        self.assertEqual(_E.rap_check_sessions(now), 0)
+        _E.set_setting("rap_session", "1")
+        _E.set_setting("rap_auto", "0")
+        self.assertEqual(_E.rap_check_sessions(now), 0, "interrupteur général OFF")
+        _E.set_setting("rap_auto", "1")
+        self.assertEqual(_E.rap_check_sessions(now), 1, "réactivé : le rapport part encore (verrou non consommé quand OFF)")
+        self.assertEqual(len(msgs), 1)
+
+    def test_suivi_off_aucun_appel_reseau(self):
+        calls = []
+        _E.get_candles = lambda *a, **k: calls.append(1) or []
+        _E.set_setting("rap_post", "0")
+        self.assertEqual(_E.rap_post_update_all(), 0)
+        self.assertEqual(calls, [])
+
+    def test_suivi_met_a_jour_la_base_sans_toucher_au_resultat(self):
+        _E.set_setting("rap_post", "1")
+        _E.set_setting("rap_post_dur", "60")
+        now = time.time()
+        ct = int(now // 60 * 60) - 300
+        self._db(1, "SL", -1.0, ct - 600, ct)
+        _E.set_meta("rap_post_since", int(ct - 10))
+        _E._rap_post_last.clear()
+        _E.get_candles = lambda sym, minutes=None, count=None: [
+            {"t": ct + 120, "o": 4140, "h": 4141, "l": 4135, "c": 4136}]
+        self.assertGreaterEqual(_E.rap_post_update_all(now), 1)
+        r = dict(_E._q("SELECT * FROM trades WHERE signal_key='rap-t-1'").fetchone())
+        self.assertEqual((r["outcome"], r["result_r"]), ("SL", -1.0), "le résultat réel ne change jamais")
+        self.assertAlmostEqual(r["post_mfe"], 20.0)
+        self.assertIsNotNone(r["post_tp_ts"])
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         sys.exit(_selftest())
     main()
+
 
 
 
