@@ -3,7 +3,6 @@
 
 
 
-
 #!/usr/bin/env python3
 """AlphaBot BOS + CHoCH — Gold & BTC — version en un seul fichier.
 
@@ -40,7 +39,7 @@ catégorie (gestion via /medias). Optionnel : variables MEDIA_TP, MEDIA_SL, MEDI
 Auto-tests du moteur H1 -> M15 -> M5 -> M1 (sans réseau ni base de prod) :  python main.py --selftest
 Sommaire : 1 Configuration · 2 Base de données · 3 Données de prix · 4 Signaux
            5 Risque · 6 Suivi des positions · 7 Graphique · 8 Telegram · 9 Boucle principale
-           10 Serveur web (Render) · 11 Auto-tests · 12 Module QML (Quasimodo) · 13 Module FIBTREND · 14 Moteur SMC · 15 Stratégie QML GAGNANT · 16 Vrai CRT
+           10 Serveur web (Render) · 11 Auto-tests · 12 Module QML (Quasimodo) · 13 Module FIBTREND · 14 Moteur SMC · 15 Stratégie QML GAGNANT · 16 Vrai CRT · 17 Zones Supply / Demand HTF · 18 Rapports QML GAGNANT
 """
 import json
 import math
@@ -199,6 +198,31 @@ SYMBOLS = {
                 "value_per_point": 1.0, "min_lot": 0.01, "lot_step": 0.01, "decimals": 2,
                 "min_sl_pct": 0.0040,       # plancher SL ~0.40% : altcoin plus nerveux que le BTC (0.20%)
                 "be_fees_buffer": 0.15},
+    # --- 10 marchés supplémentaires (24 au total) : indices mondiaux + argent + ETH, plutôt que des croisés forex à spread élevé.
+    # P&L converti en $ via la paire de référence (vpp_ref). À VÉRIFIER chez ton broker : contract size, lots, nom du symbole, spread.
+    "SPX500": {"source": "deriv", "deriv_symbol": "OTC_SPC", "value_per_point": 1.0,
+               "min_lot": 0.01, "lot_step": 0.01, "decimals": 2, "min_sl_pct": 0.0008, "be_fees_buffer": 0.5},
+    "GER40": {"source": "deriv", "deriv_symbol": "OTC_GDAXI", "vpp_from_price": True, "vpp_ref": "EURUSD", "vpp_mul": True, "contract_size": 1.0, "value_per_point": 1.1,
+               "min_lot": 0.01, "lot_step": 0.01, "decimals": 2, "min_sl_pct": 0.0008, "be_fees_buffer": 1.5},
+    "JP225": {"source": "deriv", "deriv_symbol": "OTC_N225", "vpp_from_price": True, "vpp_ref": "USDJPY", "contract_size": 1.0, "value_per_point": 0.0067,
+               "min_lot": 0.01, "lot_step": 0.01, "decimals": 2, "min_sl_pct": 0.0008, "be_fees_buffer": 5.0},
+    "AUS200": {"source": "deriv", "deriv_symbol": "OTC_AS51", "vpp_from_price": True, "vpp_ref": "AUDUSD", "vpp_mul": True, "contract_size": 1.0, "value_per_point": 0.65,
+               "min_lot": 0.01, "lot_step": 0.01, "decimals": 2, "min_sl_pct": 0.0008, "be_fees_buffer": 1.0},
+    "FRA40": {"source": "deriv", "deriv_symbol": "OTC_FCHI", "vpp_from_price": True, "vpp_ref": "EURUSD", "vpp_mul": True, "contract_size": 1.0, "value_per_point": 1.1,
+               "min_lot": 0.01, "lot_step": 0.01, "decimals": 2, "min_sl_pct": 0.0008, "be_fees_buffer": 1.0},
+    "EURGBP": {"source": "deriv", "deriv_symbol": "frxEURGBP", "vpp_from_price": True, "vpp_ref": "GBPUSD", "vpp_mul": True, 
+               "contract_size": 100000.0, "value_per_point": 127000.0, "min_lot": 0.01, "lot_step": 0.01,
+               "decimals": 5, "min_sl_pct": 0.0007, "be_fees_buffer": 5e-05},
+    "AUDJPY": {"source": "deriv", "deriv_symbol": "frxAUDJPY", "vpp_from_price": True, "vpp_ref": "USDJPY", 
+               "contract_size": 100000.0, "value_per_point": 660.0, "min_lot": 0.01, "lot_step": 0.01,
+               "decimals": 3, "min_sl_pct": 0.0008, "be_fees_buffer": 0.005},
+    "CADJPY": {"source": "deriv", "deriv_symbol": "frxCADJPY", "vpp_from_price": True, "vpp_ref": "USDJPY", 
+               "contract_size": 100000.0, "value_per_point": 660.0, "min_lot": 0.01, "lot_step": 0.01,
+               "decimals": 3, "min_sl_pct": 0.0008, "be_fees_buffer": 0.005},
+    "XAGUSD": {"source": "deriv", "deriv_symbol": "frxXAGUSD", "value_per_point": 5000.0,
+               "min_lot": 0.01, "lot_step": 0.01, "decimals": 3, "min_sl_pct": 0.0015, "be_fees_buffer": 0.02},
+    "ETHUSD": {"source": "binance", "binance_symbol": "ETHUSDT", "value_per_point": 1.0,
+               "min_lot": 0.01, "lot_step": 0.01, "decimals": 2, "min_sl_pct": 0.0030, "be_fees_buffer": 0.5},
 }
 
 
@@ -213,6 +237,8 @@ def value_per_point(symbol, price=None):
         else:
             px = price or globals().get("_last_price", {}).get(symbol)
         if px and px > 0:
+            if cfg.get("vpp_mul"):   # devise de cotation = GBP/AUD... : 1 lot en $ = taille x cours (GBPUSD, AUDUSD)
+                return cfg["contract_size"] * float(px)
             return cfg["contract_size"] / float(px)
     return cfg.get("value_per_point") or 0.0
 
@@ -1095,7 +1121,10 @@ def _clean_symbol_name(name):
     return re.sub(r"[^A-Za-z0-9]", "", name or "").upper()
 
 
-_MT5_NAME_ALIASES = {"NAS100": ("USTEC", "US100", "NDX100", "NASDAQ"), "AAVEUSD": ("AAVUSD",)}   # noms alternatifs côté broker
+_MT5_NAME_ALIASES = {"NAS100": ("USTEC", "US100", "NDX100", "NASDAQ"), "AAVEUSD": ("AAVUSD",),
+                     "SPX500": ("US500", "SP500", "SPX", "USSPX500"), "GER40": ("DE30", "DE40", "GER30", "DAX40", "DAX"),
+                     "JP225": ("JPN225", "NIKKEI225", "NI225", "JP225"),
+                     "AUS200": ("AU200", "ASX200"), "FRA40": ("FR40", "CAC40")}   # noms alternatifs côté broker
 _symbols_auto_resolved = False   # une seule tentative par démarrage (broker/nommage fixes tant que le process tourne)
 
 
@@ -2099,6 +2128,8 @@ _ensure_column("trades", "part_cfg", "TEXT")
 _ensure_column("trades", "part_done", "INTEGER DEFAULT 0")
 _ensure_column("trades", "part_r", "REAL DEFAULT 0")
 _ensure_column("trades", "part_pct", "REAL DEFAULT 0")
+# Plus haut RR atteint pendant la vie du trade (suivi par track_trade) : alimente la simulation « TP fixe » du rapport QML GAGNANT.
+_ensure_column("trades", "max_r", "REAL DEFAULT 0")
 
 
 # --- paramètres / méta -------------------------------------------------------
@@ -2361,7 +2392,7 @@ def get_limit_zone():
     return _get_choice("limit_zone", "BOTH", LIMIT_ZONES)
 
 
-SYMBOLS_ON_DEFAULT = {x.strip().upper() for x in os.getenv("SYMBOLS_ON", "XAUUSD,BTCUSD").split(",") if x.strip()}
+SYMBOLS_ON_DEFAULT = {x.strip().upper() for x in os.getenv("SYMBOLS_ON", ",".join(SYMBOLS)).split(",") if x.strip()}
 
 
 def get_symbol_on(symbol):
@@ -2724,8 +2755,7 @@ class DerivError(RuntimeError):
     """Erreur renvoyée par l'API Deriv (différent d'un problème de connexion)."""
 
 
-_deriv_ws = None      # connexion WebSocket publique, réutilisée d'un appel à l'autre
-_deriv_req_id = 0
+_deriv_tls = threading.local()   # une connexion WebSocket + compteur de requêtes PAR THREAD (scan parallèle)
 
 
 def _deriv_request(payload):
@@ -2734,19 +2764,19 @@ def _deriv_request(payload):
     La connexion est réutilisée ; si elle est tombée (inactivité, réseau), une reconnexion
     est tentée une fois avant d'abandonner.
     """
-    global _deriv_ws, _deriv_req_id
     if websocket is None:
         raise RuntimeError("module manquant : pip install websocket-client")
     last_err = None
     for _ in range(2):
         try:
-            if _deriv_ws is None:
-                _deriv_ws = websocket.create_connection(DERIV_WS_URL, timeout=15)
-            _deriv_req_id += 1
-            rid = _deriv_req_id
-            _deriv_ws.send(json.dumps({**payload, "req_id": rid}))
+            ws = getattr(_deriv_tls, "ws", None)
+            if ws is None:
+                ws = _deriv_tls.ws = websocket.create_connection(DERIV_WS_URL, timeout=15)
+            _deriv_tls.rid = getattr(_deriv_tls, "rid", 0) + 1
+            rid = _deriv_tls.rid
+            ws.send(json.dumps({**payload, "req_id": rid}))
             while True:
-                msg = json.loads(_deriv_ws.recv())
+                msg = json.loads(ws.recv())
                 if msg.get("req_id", rid) != rid:
                     continue  # réponse tardive d'une requête précédente
                 if "error" in msg:
@@ -2759,11 +2789,11 @@ def _deriv_request(payload):
         except Exception as e:  # connexion morte / timeout : on repart sur une connexion neuve
             last_err = e
             try:
-                if _deriv_ws is not None:
-                    _deriv_ws.close()
+                if getattr(_deriv_tls, "ws", None) is not None:
+                    _deriv_tls.ws.close()
             except Exception:
                 pass
-            _deriv_ws = None
+            _deriv_tls.ws = None
     raise RuntimeError(f"Deriv indisponible : {last_err}")
 
 
@@ -5378,6 +5408,8 @@ def track_trade(trade, candles):
 
         # 2) progression : BE (armé au RR propre au trade), paliers RR1/RR2/RR3 (notification groupe), TP finale
         r_fav = (favorable - entry) * side / risk
+        if "max_r" in trade:   # plus haut RR atteint (rapport QML GAGNANT) : lecture seule, ne change aucune décision
+            trade["max_r"] = max(float(trade.get("max_r") or 0.0), r_fav)
         be_arm = False    # le BE vient d'être armé sur CETTE bougie
         if not trade["be_hit"] and be_rr < tp_rr and r_fav >= be_rr:
             trade["be_hit"], trade["sl"] = 1, entry
@@ -5429,6 +5461,8 @@ def track_trade(trade, candles):
                                     "rr1_hit", "rr2_hit", "rr3_hit")}
     for k in ("part_done", "part_r", "part_pct"):
         fields[k] = trade.get(k) or 0
+    if "max_r" in trade:
+        fields["max_r"] = float(trade.get("max_r") or 0.0)
     update_trade(trade["id"], **fields)
     return events
 
@@ -5897,7 +5931,13 @@ def set_bot_on(v):
 
 
 def _news_currencies(symbol):
-    if len(symbol) == 6 and symbol.isalpha() and symbol not in ("XAUUSD", "BTCUSD"):
+    if symbol in ("GER40", "FRA40"):
+        return {"EUR", "USD"}
+    if symbol == "JP225":
+        return {"JPY", "USD"}
+    if symbol == "AUS200":
+        return {"AUD", "USD"}
+    if len(symbol) == 6 and symbol.isalpha() and symbol not in ("XAUUSD", "BTCUSD", "XAGUSD", "ETHUSD"):
         return {symbol[:3], symbol[3:]}
     return {"USD"}   # Gold, BTC, US30 : pilotés par le dollar / les news US
 
@@ -6620,7 +6660,8 @@ def _signal_keyboard():
         [{"text": "🧩 STRATÉGIES (CRT)", "callback_data": "sig:strat"}, {"text": "🕐 SESSION", "callback_data": "sig:sess"}],
         [{"text": "⏸ PAUSE APRÈS SL", "callback_data": "sig:pause"}],
         [{"text": "🔬 FILTRES QUALITÉ", "callback_data": "sig:qf"}, {"text": "🌍 ACTIFS", "callback_data": "sig:sym"}],
-        [{"text": "⚙️ QML", "callback_data": "qml:home"}, {"text": "⚙️ FIBTREND", "callback_data": "ft:home"}],
+        [{"text": "🏆 QML GAGNANT (rapports, ATR, zones HTF)", "callback_data": "qmlg:home"}],
+        [{"text": "⚙️ QML Quasimodo (ancien)", "callback_data": "qml:home"}, {"text": "⚙️ FIBTREND", "callback_data": "ft:home"}],
         [{"text": "⚙️ VRAI CRT", "callback_data": "vcrt:home"}],
         [{"text": "🔙 Menu", "callback_data": "menu:home"}]]}
 
@@ -6881,7 +6922,9 @@ def _media_from_message(msg):
 
 _ANALYSE_SYMS = {"XAU": "XAUUSD", "BTC": "BTCUSD", "CAD": "USDCAD", "JPY": "USDJPY",
                  "EUR": "EURUSD", "GBP": "GBPUSD", "CHF": "USDCHF", "AUD": "AUDUSD", "NZD": "NZDUSD",
-                 "EJ": "EURJPY", "GJ": "GBPJPY", "US30": "US30", "NAS": "NAS100", "AAVE": "AAVEUSD"}   # + marchés du module QML (jusqu'à 10, voir QML_MARKETS)
+                 "EJ": "EURJPY", "GJ": "GBPJPY", "US30": "US30", "NAS": "NAS100", "AAVE": "AAVEUSD",
+                 "SPX": "SPX500", "GER": "GER40", "JP": "JP225", "AUS": "AUS200",
+                 "FRA": "FRA40", "EG": "EURGBP", "AJ": "AUDJPY", "CJ": "CADJPY", "XAG": "XAGUSD", "ETH": "ETHUSD"}   # + marchés du module QML (jusqu'à 10, voir QML_MARKETS)
 
 
 def _analyse_text():
@@ -6891,7 +6934,7 @@ def _analyse_text():
 
 def _analyse_keyboard():
     codes = {v: k for k, v in _ANALYSE_SYMS.items()}
-    icons = {"XAUUSD": "🥇", "BTCUSD": "₿", "NAS100": "📈", "US30": "📈", "AAVEUSD": "🪙"}
+    icons = {"XAUUSD": "🥇", "BTCUSD": "₿", "NAS100": "📈", "US30": "📈", "AAVEUSD": "🪙", "ETHUSD": "🪙", "XAGUSD": "🥈", "SPX500": "📈", "GER40": "📈", "JP225": "📈", "AUS200": "📈", "FRA40": "📈"}
     shown = ["XAUUSD", "BTCUSD", "USDCAD", "USDJPY"] + [m for m in SYMBOLS if m not in ("XAUUSD", "BTCUSD", "USDCAD", "USDJPY")]
     btns = [{"text": f"{icons.get(m, '💵')} {m}", "callback_data": f"ana:sym:{codes[m]}"} for m in shown if m in codes]
     return _with_back({"inline_keyboard": [btns[i:i + 2] for i in range(0, len(btns), 2)]})
@@ -7114,6 +7157,7 @@ def _mpositions_keyboard():
 def _menu_keyboard():
     return {"inline_keyboard": [
         [{"text": "🧩 Stratégies", "callback_data": "str:home"}],
+        [{"text": "🏆 QML GAGNANT · alertes · rapports · filtres", "callback_data": "qmlg:home"}],
         [{"text": "⏸ ARRÊTER LE BOT", "callback_data": "bot:stop"} if get_bot_on()
          else {"text": "▶️ DÉMARRER LE BOT", "callback_data": "bot:start"}],
         [{"text": "💰 Risque", "callback_data": "menu:risque"}, {"text": "⚙️ Levier", "callback_data": "menu:levier"}],
@@ -7166,7 +7210,7 @@ def _strategies_keyboard():
         [_btn("FIBTREND", "str:ft", get_ft_on()), _btn("FIBTREND auto (signal)", "str:ftauto", get_ft_auto())],
         [_btn("QML GAGNANT", "str:qmlg", get_qmlg_on()), {"text": "⚙️ QML GAGNANT", "callback_data": "qmlg:home"}],
         [_btn("📈 Ordres MT5 (API)", "str:mt5", get_mt5_orders_on())],
-        [{"text": "📊 Analyse (point potentiel)", "callback_data": "ana:home"}, {"text": "⚙️ QML", "callback_data": "qml:home"}],
+        [{"text": "📊 Analyse (point potentiel)", "callback_data": "ana:home"}, {"text": "⚙️ QML Quasimodo (ancien)", "callback_data": "qml:home"}],
         [{"text": "⚙️ FIBTREND", "callback_data": "ft:home"}],
         [_btn("FVG gagnant", "str:fvgg", get_fvgg_on()), {"text": "⚙️ FVG gagnant", "callback_data": "fvgg:home"}],
     ]})
@@ -7227,6 +7271,7 @@ def handle_command(text):
                "/pausesl [on|off] [nb_SL] [bougies] — pause automatique après N SL consécutifs (stratégie SETUP50)\n"
                "/medias — stickers / images / GIF du groupe (TP, SL, BE, motivation)\n"
                "/qml [on|off] — module QML (TF M5/M15, filtre H1 optionnel, M1 avalement) et clôtures partielles\n"
+               "/qmlgrapport [jour|semaine|mois|tout] — rapport QML GAGNANT (trades, TP / SL, winrate, profit factor, drawdown, RR)\n"
                "/ft [on|off|auto|struct|tf 5|tp FIB0/LIQ/RR|rr 2|side|tl] — module FIBTREND (BOS+CHoCH, Fibo 50 %, avalement/pin bar), activable à part\n"
                "/fvgg [on|off|auto|heures 9-16|jours lun-ven] — FVG gagnant (Gold M3, ventes) : heures et jours réglables\n"
                "/analyse — analyse technique / fondamentale à la demande (BTCUSD, XAUUSD)\n"
@@ -7497,6 +7542,11 @@ def handle_command(text):
         return (_qml_text(), _qml_keyboard())
     if cmd == "/ft":
         return (_ft_command(parts), _ft_keyboard())
+    if cmd == "/qmlgrapport":   # rapport QML GAGNANT à la demande : /qmlgrapport [jour|semaine|mois|tout]
+        rep_txt = qmlg_period_report(parts[1] if len(parts) > 1 else "jour")
+        if len(rep_txt) > 3800:   # trop long pour un seul message : le bouton 📊 du menu QML GAGNANT envoie tout
+            rep_txt = _qmlg_split(rep_txt)[0] + "\n\n… suite : bouton 📊 du menu ⚙️ QML GAGNANT."
+        return (rep_txt, _qmlg_keyboard())
     if cmd == "/fvggrapport":
         return (fvgg_day_report(int(datetime.now(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()), final=False), _fvgg_keyboard())
     if cmd == "/fvgg":
@@ -9095,6 +9145,35 @@ def _be_watch_loop():
         time.sleep(BE_WATCH_INTERVAL)
 
 
+SCAN_WORKERS = max(1, _env_int("SCAN_WORKERS", 8))   # nb de marchés scannés EN MÊME TEMPS (threads)
+
+
+def _scan_symbol_all(symbol):
+    """Tous les modules d'UN marché (chacun isolé : une erreur n'arrête jamais les autres)."""
+    try:
+        process_symbol(symbol)
+    except Exception:
+        print(f"[{symbol}] erreur :")
+        traceback.print_exc()
+    for label, fn in (("QML", qml_process_symbol), ("FIBTREND", ft_process_symbol),
+                      ("FVG gagnant", fvgg_process_symbol), ("Vrai CRT", vcrt_process_symbol)):
+        try:
+            fn(symbol)   # stratégies séparées (OFF par défaut) : jamais bloquantes
+        except Exception:
+            print(f"[{symbol}] module {label} : erreur (ignorée)")
+            traceback.print_exc(limit=-3)
+
+
+def _scan_all_symbols():
+    """Scanne tous les marchés en parallèle. Le thread principal garde _tf_lock pendant tout le passage
+    (un changement de timeframe attend la fin) ; les workers ne le prennent pas, sinon ils se sérialiseraient."""
+    from concurrent.futures import ThreadPoolExecutor
+    with _tf_lock:
+        with ThreadPoolExecutor(max_workers=min(SCAN_WORKERS, max(1, len(SYMBOLS))),
+                                thread_name_prefix="scan") as ex:
+            list(ex.map(_scan_symbol_all, list(SYMBOLS)))
+
+
 def _trading_loop():
     """La boucle de scan (symboles + rapport quotidien), tourne en continu en arrière-plan."""
     try:
@@ -9111,33 +9190,7 @@ def _trading_loop():
                 retry_unsent_signals()
             except Exception:
                 traceback.print_exc()
-            for symbol in SYMBOLS:
-                try:
-                    with _tf_lock:   # un changement de timeframe attend la fin du passage en cours
-                        process_symbol(symbol)
-                except Exception:
-                    print(f"[{symbol}] erreur :")
-                    traceback.print_exc()
-                try:
-                    qml_process_symbol(symbol)   # stratégie QML séparée (OFF par défaut) : jamais bloquante
-                except Exception:
-                    print(f"[{symbol}] module QML : erreur (ignorée)")
-                    traceback.print_exc(limit=-3)
-                try:
-                    ft_process_symbol(symbol)    # stratégie FIBTREND séparée (OFF par défaut) : jamais bloquante
-                except Exception:
-                    print(f"[{symbol}] module FIBTREND : erreur (ignorée)")
-                    traceback.print_exc(limit=-3)
-                try:
-                    fvgg_process_symbol(symbol)  # stratégie FVG gagnant séparée (OFF par défaut) : jamais bloquante
-                except Exception:
-                    print(f"[{symbol}] module FVG gagnant : erreur (ignorée)")
-                    traceback.print_exc(limit=-3)
-                try:
-                    vcrt_process_symbol(symbol)  # stratégie Vrai CRT séparée (OFF par défaut) : jamais bloquante
-                except Exception:
-                    print(f"[{symbol}] module Vrai CRT : erreur (ignorée)")
-                    traceback.print_exc(limit=-3)
+            _scan_all_symbols()
             if time.time() - last_mt5_sync >= MT5_SYNC_INTERVAL:   # réconciliation broker, indépendante du scan par symbole
                 last_mt5_sync = time.time()
                 try:
@@ -9150,6 +9203,10 @@ def _trading_loop():
                 traceback.print_exc()
             try:
                 fvgg_maybe_reports()   # rapports FVG gagnant : sessions + rapport final du soir (une seule fois chacun)
+            except Exception:
+                traceback.print_exc()
+            try:
+                qmlg_maybe_reports()   # rapports QML GAGNANT : sessions + rapport final du soir 21h (une seule fois chacun)
             except Exception:
                 traceback.print_exc()
             time.sleep(scan_interval())
@@ -10692,7 +10749,7 @@ class TestAjoutsNewsStopUS30(unittest.TestCase):
         self.assertEqual(_E.value_per_point("US30", 42000), 1.0)
         self.assertGreater(_E.calc_lot("US30", 10, 50.0, price=42000)["lot"], 0)
         self.assertIn("US30", _E._ANALYSE_SYMS.values())
-        self.assertFalse(_E.get_symbol_on("US30"), "nouveaux marchés OFF par défaut")
+        self.assertTrue(_E.get_symbol_on("US30"), "24 marchés actifs par défaut")
 
     def test_news_fenetre_et_devises(self):
         self._ev("USD", 10)
@@ -10928,7 +10985,7 @@ class TestActifsEtEntrees(unittest.TestCase):
             for x in _E.SYMBOLS:
                 _E._q("DELETE FROM settings WHERE key=?", ("sym_on_" + x,), commit=True)
             self.assertTrue(_E.get_symbol_on("XAUUSD") and _E.get_symbol_on("BTCUSD"))
-            self.assertFalse(_E.get_symbol_on("USDCAD") or _E.get_symbol_on("USDJPY"), "forex désactivé par défaut")
+            self.assertTrue(_E.get_symbol_on("USDCAD") and _E.get_symbol_on("USDJPY"), "24 marchés actifs par défaut")
             self.assertTrue(_E.set_symbol_on("USDCAD", True) and _E.get_symbol_on("USDCAD"))
             self.assertFalse(_E.set_symbol_on("INCONNU", True))
             self.assertIn("ssym:USDJPY", str(_E._signal_sym_keyboard()))
@@ -10940,7 +10997,7 @@ class TestActifsEtEntrees(unittest.TestCase):
     def test_actif_desactive_pas_de_scan(self):
         old = _E.get_setting("sym_on_USDJPY")
         try:
-            _E._q("DELETE FROM settings WHERE key='sym_on_USDJPY'", commit=True)
+            _E.set_setting("sym_on_USDJPY", "0")   # 24 marchés ON par défaut : on désactive explicitement
             _E._q("DELETE FROM trades WHERE symbol='USDJPY'", commit=True)
             calls = []
             saved = _E.get_candles
@@ -12528,7 +12585,7 @@ def _selftest():
     suite, loader = unittest.TestSuite(), unittest.TestLoader()
     for cls in (TestRetracement, TestContinuation, TestInvalidationHTF, TestChop, TestGetExtTf,
                 TestLiquiditePure, TestM1NeDecidePasSeul, TestLogs, TestEntreeM5, TestNonRegression, TestVraiCRT, TestVcrtTf, TestVcrtTp,
-                TestHtfM15, TestBE, TestEntreeOBFVG, TestSLTPCRT, TestSignauxSimultanes, TestLectureExtInt, TestModifyPositionGardeSLTP, TestBEDoubleVerif, TestClientId, TestLogVolumeReel, TestRiskGateUniversel, TestFiltresQualite, TestActifsEtEntrees, TestAjoutsNewsStopUS30, TestQmlSansLimiteAge, TestQmlMemoireEtHistoriqueProfond, TestSetupEngineEntreeEtPause, TestMoteurSmc, TestFvgGagnant, TestQmlGagnant, TestComputeTrade, TestQmlGagnantBoutons, TestQmlGagnantHtfEtRegles, TestQmlGagnantAlertes, TestFibtrendBosChoch, TestOrdresMt5EtStickers, TestVcrtEntry, TestEtiquettesStrategies, TestNas100Aave):
+                TestHtfM15, TestBE, TestEntreeOBFVG, TestSLTPCRT, TestSignauxSimultanes, TestLectureExtInt, TestModifyPositionGardeSLTP, TestBEDoubleVerif, TestClientId, TestLogVolumeReel, TestRiskGateUniversel, TestFiltresQualite, TestActifsEtEntrees, TestAjoutsNewsStopUS30, TestQmlSansLimiteAge, TestQmlMemoireEtHistoriqueProfond, TestSetupEngineEntreeEtPause, TestMoteurSmc, TestFvgGagnant, TestQmlGagnant, TestComputeTrade, TestQmlGagnantBoutons, TestQmlGagnantHtfEtRegles, TestQmlGagnantAlertes, TestQmlgRapports, TestFibtrendBosChoch, TestOrdresMt5EtStickers, TestVcrtEntry, TestEtiquettesStrategies, TestNas100Aave):
         suite.addTests(loader.loadTestsFromTestCase(cls))
     return 0 if unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful() else 1
 
@@ -12839,7 +12896,7 @@ def _env_on(name, default=False):
 
 
 QML_MARKETS = [x for x in (y.strip().upper() for y in os.getenv(
-    "QML_MARKETS", "XAUUSD,BTCUSD,EURUSD,GBPUSD,USDJPY,USDCHF,USDCAD,AUDUSD,NZDUSD,EURJPY,US30,NAS100,AAVEUSD").split(",")) if x in SYMBOLS][:14]
+    "QML_MARKETS", ",".join(SYMBOLS)).split(",")) if x in SYMBOLS][:30]
 QML_ZONE_MAX_BARS = _env_int("QML_ZONE_MAX_BARS", 0)      # 0 = AUCUNE limite d'âge (défaut) : seule l'invalidation structurelle compte
 QML_HISTORY_BARS = _env_int("QML_HISTORY_BARS", 5000)     # fenêtre analysée à chaque nouvelle bougie (M15 ≈ 7 semaines)
 QML_DEEP_BARS = _env_int("QML_DEEP_BARS", 20000)          # balayage PROFOND au démarrage, par pages de 5000 (M15 ≈ 7 mois) ; les zones trouvées sont ensuite mémorisées
@@ -15643,7 +15700,7 @@ def qml_gagnant_text(res):
 
 
 # --- REJET, VALIDATION, SCAN MULTI-MARCHÉS / MULTI-TF, JSON ----------------------------------------------
-_QMLG_REASON_LBL = {"tendance_avant": "pas de BOS avant", "sweep": "pas de sweep", "choch_cloture": "CHoCH non clôturé",
+_QMLG_REASON_LBL = {"viv": "CHoCH sans vivacité", "tendance_avant": "pas de BOS avant", "sweep": "pas de sweep", "choch_cloture": "CHoCH non clôturé",
                     "zone_epaule": "zone ≠ épaule", "zone_fraiche": "zone mitigée", "plan": "plan de trade impossible",
                     "rr1": f"RR1 < {QMLG_MIN_RR:g}", "htf": "contre biais H1", "sd": "hors zone Supply/Demand HTF fraîche"}
 
@@ -15732,6 +15789,11 @@ def _qmlg_record(symbol, tf, q, structure, candles):
             sd_widen_plan(v.get("trade"), q["dir"] == "bull", get_sd_mult())
             if direct:
                 sd_widen_plan(direct.get("trade"), q["dir"] == "bull", get_sd_mult())
+    if get_qmlg_viv_on():   # vivacité du CHoCH (OFF par défaut) : un CHoCH mou / lent n'est pas un vrai retournement -> non valide
+        viv_ok, _viv_txt = qmlg_vivacity(q, candles)
+        if not viv_ok:
+            v = dict(v, valid=False, reasons=list(v["reasons"]) + ["viv"])
+            direct = None
     ag = None
     if QMLG_AGENTS and (v["valid"] or direct):   # 3 agents : aucun QML n'est validé / envoyé sans leur accord
         ag = qmlg_agents(symbol, tf, q, structure, candles, (direct or v)["trade"])
@@ -15871,7 +15933,8 @@ def qmlg_place_alerts(data):
             store[key] = {"key": key, "symbol": f["symbol"], "tf": f["tf"], "dir": f["dir"],
                           "zone": {"top": f["zone"]["top"], "bottom": f["zone"]["bottom"]},
                           "sl": p["sl"], "atr": p.get("atr"), "tp1": p["tp1"], "tp1_kind": p["tp1_kind"], "tp2": p["tp2"], "tp2_kind": p["tp2_kind"],
-                          "last_t": f["last_t"], "entered": False, "created_ts": time.time()}
+                          "last_t": f["last_t"], "entered": False, "created_ts": time.time(),
+                          "src_type": f.get("type"), "statut": f.get("statut")}   # type de source du QML (rapports)
             placed += 1
         if placed:
             _qmlg_alerts_save(store)
@@ -16178,6 +16241,8 @@ def qmlg_alert_deliver(ev):
                 risk_usd=li["real_risk"], lot=li["lot"], leverage=get_leverage(), opened_ts=now_ts(),
                 last_ts=ev["t"] + a["tf"] * 60 - 1,   # le suivi commence APRÈS la clôture de la bougie de réaction
                 exec_status=None, part_cfg=None)
+            qmlg_meta_save(trade_id, a, ev, tp_rr, be_rr)   # archive pour les rapports (réaction, type de source, RR1 / RR2, réglages)
+            qmlg_log_alert("reaction", a, pattern=ev.get("pattern"), trade_id=trade_id, ts=ev["t"] + a["tf"] * 60)
             _deliver_signal(trade_id, sym, admin_txt="", group_txt=caption, chart=path)
         except Exception:
             traceback.print_exc(limit=-3)
@@ -16230,6 +16295,7 @@ def qmlg_alert_tick():
                 traceback.print_exc(limit=-3)
         else:
             a = ev["alert"]
+            qmlg_log_alert(ev["type"], a)   # « invalid » = zone TRAVERSÉE sans réaction ; « expired » : rapport du soir
             print(f"[qmlg-alertes] {a['symbol']} M{a['tf']} zone {a['zone']['bottom']:g}-{a['zone']['top']:g} : alerte supprimée ({ev['type']})")
     return sent
 
@@ -16432,12 +16498,16 @@ def qmlg_direct_deliver(chat_id, data, max_items=5):
 def _qmlg_menu_text():
     return (f"🏆 <b>QML GAGNANT</b> — {'🟢 ON' if get_qmlg_on() else '🔴 OFF'}\n\n"
             f"🔔 <b>Alerte réaction</b> : {'🟢 ON' if get_qmlg_alert_on() else '🔴 OFF'} · TF "
-            f"{', '.join(_tf_lbl(t) for t in get_qmlg_alert_tfs())} · {len(qmlg_alert_symbols())} marché(s) (menu 🌍 ACTIFS)\n"
+            f"{', '.join(_tf_lbl(t) for t in get_qmlg_alert_tfs())} · <b>{len(qmlg_alert_symbols())}/{len(SYMBOLS)} marchés ON</b> (bouton 🌍 Actifs)\n"
+            + ("⚠️ Alerte OFF : aucun trade QML GAGNANT n'est pris, donc les rapports seront vides. Active 🔔 pour recevoir signaux ET rapports.\n"
+               if not get_qmlg_alert_on() else "")
+            + ""
             f"🔒 <b>BE</b> : {'🟢 ON' if get_qmlg_be_on() else '🔴 OFF'} (SL → entrée à RR{get_be_rr():g}) · SL toujours derrière le sweep\n"
             f"📈 <b>Biais H1</b> : {'🟢 ON (QML contre le biais ignorés)' if get_qmlg_htf_on() else '🔴 OFF (aucun filtre de tendance)'}\n"
-            f"{sd_menu_text()}"
+            f"{sd_menu_text()}{qmlg_viv_menu_text()}"
             f"📏 <b>SL mini ATR</b> : {'🟢 ON · %g ATR' % get_qmlg_atr_value() if get_qmlg_atr_on() else '🔴 OFF'} (signal ignoré si entrée → SL est plus court)\n"
             f"🎯 <b>TP</b> : {'AUTO (prochaines liquidités)' if get_qmlg_tp_rr() is None else 'FIXE RR%g (pas de TP2)' % get_qmlg_tp_rr()}\n"
+            f"📊 <b>Rapports</b> : {'🟢 ON' if get_qmlg_reports() else '🔴 OFF'} · chaque session + rapport final {get_qmlg_report_hour():02d}h UTC \u2014 trades, TP / SL, winrate, profit factor, drawdown, RR\n"
             f"C'est toi qui l'actives. Elle alerte seulement sur une RÉACTION dans une zone QML (avalement ou pin bar), pas quand le prix "
             f"y entre. Entrée, SL, TP1 / TP2 (RR), BE, lot, image et stickers partent au groupe, puis RR / BE / TP / SL en réponse. "
             f"Seuls les TF cochés ci-dessous sont scannés (chaque TF à chaque clôture de bougie : M1 = 1 min, M5 = 5 min, M15 = 15 min).\n\n"
@@ -16451,6 +16521,11 @@ def _qmlg_keyboard():
     tfs = get_qmlg_alert_tfs()
     return _with_back({"inline_keyboard": [
         [{"text": f"🔔 Alerte réaction : {'ON ✅' if get_qmlg_alert_on() else 'OFF'}", "callback_data": "qmlg:alert"}],
+        [{"text": f"🌍 Actifs : {sum(1 for x in SYMBOLS if get_symbol_on(x))}/{len(SYMBOLS)} ON  (choisir)", "callback_data": "sig:sym"}],
+        [{"text": f"📊 Rapports auto : {'ON ✅' if get_qmlg_reports() else 'OFF'}", "callback_data": "qmlg:rep"},
+         {"text": "📊 Rapport du jour", "callback_data": "qmlg:repnow"}],
+        [{"text": "📆 Semaine", "callback_data": "qmlg:repweek"}, {"text": "📆 Mois", "callback_data": "qmlg:repmonth"},
+         {"text": "🌐 Global", "callback_data": "qmlg:repall"}],
         [{"text": f"🔒 BE : {'ON ✅' if get_qmlg_be_on() else 'OFF'}", "callback_data": "qmlg:be"},
          {"text": f"📈 Biais H1 : {'ON ✅' if get_qmlg_htf_on() else 'OFF'}", "callback_data": "qmlg:htf"}],
         [{"text": f"{'✅ ' if get_qmlg_tp_rr() is None else ''}TP auto", "callback_data": "qmlg:tp:auto"}]
@@ -16460,6 +16535,7 @@ def _qmlg_keyboard():
         [{"text": f"{'✅ ' if get_qmlg_atr_value() == float(v) else ''}{v:g}", "callback_data": f"qmlg:atr:{v:g}"} for v in QMLG_ATR_CHOICES[4:]],
         [{"text": f"{'✅ ' if t in tfs else ''}{_tf_lbl(t)}", "callback_data": f"qmlg:tf:{t}"} for t in QMLG_ALERT_TF_CHOICES],
         *sd_keyboard_rows(),
+        *qmlg_viv_keyboard_rows(),
         [{"text": "🔍 Analyse", "callback_data": "qmlg:analyse"}],
         [{"text": "⏳ Ordre limite", "callback_data": "qmlg:limit"}, {"text": "⚡ Entrée directe", "callback_data": "qmlg:direct"}],
     ]})
@@ -16508,6 +16584,10 @@ def _qmlg_callback(cq, arg):
         _edit(cq, f"⏳ {_QMLG_JOBS[arg]} en cours… le résultat arrive dans un instant.", None)
         threading.Thread(target=_qmlg_job, args=(cq["message"]["chat"]["id"], arg), daemon=True, name=f"qmlg-{arg}").start()
         return "Scan lancé"
+    if arg in _QMLG_REP_KINDS:   # 📊 rapports à la demande : envoyés dans la conversation, le menu reste en place
+        for part in _qmlg_split(qmlg_period_report(_QMLG_REP_KINDS[arg])):
+            send(cq["message"]["chat"]["id"], part)
+        return "Rapport envoyé"
     toast = ""
     if arg == "alert":   # 🔔 Alerte réaction ON / OFF : repart de zéro, les boucles (déjà lancées au démarrage) font le reste
         on = not get_qmlg_alert_on()
@@ -16517,6 +16597,15 @@ def _qmlg_callback(cq, arg):
         on = not get_qmlg_be_on()
         set_setting("qmlg_be_on", "1" if on else "0")
         toast = "BE QML GAGNANT : " + ("ON" if on else "OFF")
+    elif arg == "rep":   # 📊 Rapports automatiques (sessions + soir) ON / OFF
+        on = not get_qmlg_reports()
+        set_setting("qmlg_reports", "1" if on else "0")
+        toast = "Rapports QML GAGNANT : " + ("ON" if on else "OFF")
+    elif arg == "viv":   # ⚡ Vivacité du CHoCH ON / OFF : alertes déjà posées effacées, reposées au prochain scan
+        on = not get_qmlg_viv_on()
+        set_setting("qmlg_viv", "1" if on else "0")
+        qmlg_alerts_clear()
+        toast = "Vivacité CHoCH : " + ("ON" if on else "OFF")
     elif arg == "htf":   # 📈 Biais H1 ON / OFF : les alertes déjà posées sont effacées (elles seront reposées au prochain scan avec le nouveau filtre)
         on = not get_qmlg_htf_on()
         set_setting("qmlg_htf", "1" if on else "0")
@@ -17975,7 +18064,7 @@ class TestNas100Aave(unittest.TestCase):
             li = _E.calc_lot(sym, 10, sl, price=px)
             self.assertGreater(li["lot"], 0)
             self.assertLessEqual(li["real_risk"], 10.0 + 1e-6)
-            self.assertFalse(_E.get_symbol_on(sym), "nouveaux marchés OFF par défaut")
+            self.assertTrue(_E.get_symbol_on(sym), "24 marchés actifs par défaut")
             self.assertIn(sym, _E.MT5_SYMBOL_MAP)
             self.assertIn(sym, _E._ANALYSE_SYMS.values())
             self.assertIn(sym, _E.QML_MARKETS)
@@ -18088,7 +18177,41 @@ def sd_detect_zones(candles):
         if not base:
             continue
         z = {"kind": "demand" if up else "supply", "top": max(candles[k]["h"] for k in base),
-             "bottom": min(candles[k]["l"] for k in base), "t": candles[min(base)]["t"], "i_imp": i}
+             "bottom": min(candles[k]["l"] for k in base), "t": candles[min(base)]["t"], "i_imp": i, "src": "OB/S&D"}
+        z["status"], z["touches"] = _sd_status(z, candles)
+        zones.append(z)
+    return zones
+
+
+SD_FVG_MIN_ATR = _env_float("SD_FVG_MIN_ATR", 0.3)   # imbalance « stratégique » : trou >= N x ATR de l'UT haute (les micro-trous sont ignorés)
+
+
+def get_sd_fvg():
+    """Imbalances (FVG) non mitigées de l'UT haute comptent aussi comme zones (clé « sd_fvg »). OFF par défaut."""
+    return _get_bool_setting("sd_fvg", False)
+
+
+def sd_detect_fvg(candles):
+    """Imbalances (Fair Value Gap, 3 bougies) de l'UT haute : trou haussier = zone Demand, baissier = Supply. Même état que les autres
+    zones : fresh (jamais retouchée, mèches comprises) / mitigated / broken (clôture au-delà du bord lointain)."""
+    n, p = len(candles), SD_ATR_PERIOD
+    if n < p + 3:
+        return []
+    tr = [0.0] + [max(candles[i]["h"] - candles[i]["l"], abs(candles[i]["h"] - candles[i - 1]["c"]),
+                      abs(candles[i]["l"] - candles[i - 1]["c"])) for i in range(1, n)]
+    zones = []
+    for i in range(p + 2, n):
+        atr = sum(tr[i - p + 1:i + 1]) / p
+        a, c = candles[i - 2], candles[i]
+        if atr <= 0:
+            continue
+        if c["l"] > a["h"] and c["l"] - a["h"] >= SD_FVG_MIN_ATR * atr:
+            z = {"kind": "demand", "top": c["l"], "bottom": a["h"]}
+        elif c["h"] < a["l"] and a["l"] - c["h"] >= SD_FVG_MIN_ATR * atr:
+            z = {"kind": "supply", "top": a["l"], "bottom": c["h"]}
+        else:
+            continue
+        z.update(t=a["t"], i_imp=i, src="FVG")
         z["status"], z["touches"] = _sd_status(z, candles)
         zones.append(z)
     return zones
@@ -18122,7 +18245,8 @@ def sd_zones(symbol, htf):
         print(f"[sd] {symbol} {_tf_lbl(htf)} : bougies indisponibles ({type(e).__name__})")
         return None
     n = len(candles)
-    fresh = [dict(z, htf=htf) for z in sd_detect_zones(candles) if z["status"] == "fresh" and n - z["i_imp"] <= SD_MAX_AGE_BARS]
+    allz = sd_detect_zones(candles) + (sd_detect_fvg(candles) if get_sd_fvg() else [])   # + imbalances non mitigées si activées
+    fresh = [dict(z, htf=htf) for z in allz if z["status"] == "fresh" and n - z["i_imp"] <= SD_MAX_AGE_BARS]
     _sd_cache[(symbol, htf)] = (now, fresh)
     return fresh
 
@@ -18162,7 +18286,7 @@ def sd_check_qml(symbol, ltf, q):
         if ok and t_q is not None and t_q < z["t"]:
             ok = False   # QML formé avant la zone : ce n'est pas un QML de cette zone
         if ok:
-            return True, f"{want} {_tf_lbl(htf)} {z['bottom']:g}-{z['top']:g}"
+            return True, f"{z.get('src') or 'S/D'} {want} {_tf_lbl(htf)} {z['bottom']:g}-{z['top']:g}"
     return False, f"hors zone {'Demand' if want == 'demand' else 'Supply'} {_tf_lbl(htf)} fraîche"
 
 
@@ -18196,7 +18320,7 @@ def sd_menu_text():
     return (f"🧱 <b>Zones HTF</b> : 🟢 ON · {pairs or 'aucune paire'}\n"
             f"   QML achat seulement dans une Demand fraîche, vente dans un Supply frais · mode "
             f"{'ENTIÈREMENT dedans' if get_sd_inside() else 'chevauche'} · touches max {get_sd_max_touches()} · "
-            f"SL élargi de {get_sd_mult():g} ATR\n")
+            f"SL élargi de {get_sd_mult():g} ATR · imbalances FVG {'🟢 ON' if get_sd_fvg() else '🔴 OFF'}\n")
 
 
 def sd_keyboard_rows():
@@ -18204,6 +18328,7 @@ def sd_keyboard_rows():
     rows = [[{"text": f"🧱 Zones HTF : {'ON ✅' if on else 'OFF'}", "callback_data": "qmlg:sd"}]]
     if not on:
         return rows
+    rows.append([{"text": f"📐 Imbalances FVG HTF : {'ON ✅' if get_sd_fvg() else 'OFF'}", "callback_data": "qmlg:sdf"}])
     m = get_sd_mult()
     rows.append([{"text": f"{'✅ ' if m == float(v) else ''}SL+{v:g}", "callback_data": f"qmlg:sdm:{v:g}"} for v in SD_SL_ATR_CHOICES])
     rows.append([{"text": f"Mode : {'dedans' if get_sd_inside() else 'chevauche'}", "callback_data": "qmlg:sdmode"},
@@ -18230,6 +18355,10 @@ def sd_callback(arg):
         if any(v == float(x) for x in SD_SL_ATR_CHOICES):
             set_setting("sd_sl_atr", f"{v:g}")
             toast = f"SL élargi de {v:g} ATR"
+    elif arg == "sdf":
+        on = not get_sd_fvg()
+        set_setting("sd_fvg", "1" if on else "0")
+        toast = "Imbalances FVG HTF : " + ("ON" if on else "OFF")
     elif arg == "sdmode":
         set_setting("sd_inside", "0" if get_sd_inside() else "1")
         toast = "Mode : " + ("entièrement dedans" if get_sd_inside() else "chevauche")
@@ -18249,10 +18378,779 @@ def sd_callback(arg):
     return toast
 
 
+# ============================================================================
+# 18. RAPPORTS QML GAGNANT — par session, rapport final du soir (21h UTC), et à la demande
+#
+# Ne touche NI à la détection QML, NI aux entrées, NI aux SL / TP : il LIT seulement les trades `kind='QMLG'` de la base
+# (+ deux petites tables d'archive remplies au moment du signal : qmlg_meta, qmlg_alert_log).
+#
+#   • Rapport final du soir à QMLG_REPORT_HOUR_UTC (21 par défaut = 21h00 UTC = 21h au Burkina Faso) : chaque trade pris (heure,
+#     marché, sens, entrée, SL, TP, RR1 / RR final, résultat TP / SL / BE, R et $, cumul), puis un bilan « façon rapport MT5 » :
+#     nombre de TP / SL / BE, winrate, profit factor, net en R et en $, espérance, drawdown max, pertes consécutives max, RR1 / RR2 /
+#     RR3 atteints, mode de TP (RR fixe ou RR variable) et simulation « et si TP fixe à RR1 / 2 / 3 / 4 / 6 / 10 ».
+#   • Rapport de chaque SESSION (Asie, Londres, New York, Soirée) dès qu'elle est terminée : mêmes lignes + même bilan.
+#   • Bloc « Zones QML » : réactions, zones TRAVERSÉES sans réaction, zones expirées, avec le type de source du QML.
+#   • À la demande : bouton 📊 du menu QML GAGNANT, ou /qmlgrapport [jour|semaine|mois|tout].
+#
+# Chaque rapport part UNE seule fois (clé « qmlg_rep:<date>:<session|soir> » dans la table meta, posée avant l'envoi).
+# Réglages : bouton « Rapports auto » du menu QML GAGNANT (clé qmlg_reports, ON par défaut) ; heure via QMLG_REPORT_HOUR_UTC.
+# Limite connue de la simulation « TP fixe » : le plus haut RR atteint (max_r) est mesuré jusqu'à la clôture du trade ; un trade
+# fermé au BE ou à un TP plus court ne dit rien sur un RR plus lointain : il est alors compté « non évaluable », jamais inventé.
+# ============================================================================
+QMLG_REPORT_HOUR = _env_int("QMLG_REPORT_HOUR_UTC", DAILY_REPORT_HOUR_UTC)   # heure du rapport final (UTC, comme le reste du bot)
+QMLG_REPORT_WAIT_H = _env_int("QMLG_REPORT_WAIT_H", 3)                       # session : on attend les trades ouverts au plus N h après sa fin
+QMLG_REPORT_SIM_RR = (1, 2, 3, 4, 6, 10)                                     # RR fixes simulés dans le rapport
+QMLG_REPORT_MAX_TRADES = _env_int("QMLG_REPORT_MAX_TRADES", 25)             # au-delà (semaine / mois / global) : bilan seul, sans le détail trade par trade
+_QMLG_REP_KINDS = {"repnow": "jour", "repweek": "semaine", "repmonth": "mois", "repall": "tout"}   # boutons 📊 du menu QML GAGNANT
+_qmlg_rep_lock = threading.Lock()
+
+_q("CREATE TABLE IF NOT EXISTS qmlg_meta (trade_id INTEGER PRIMARY KEY, tf INTEGER, pattern TEXT, src_type TEXT, statut TEXT, "
+   "zone_top REAL, zone_bottom REAL, rr1 REAL, rr2 REAL, tp_rr REAL, tp_mode TEXT, be_rr REAL, atr_on INTEGER, atr_val REAL, "
+   "htf_on INTEGER, sd_on INTEGER)", commit=True)
+_q("CREATE TABLE IF NOT EXISTS qmlg_alert_log (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, event TEXT, symbol TEXT, tf INTEGER, "
+   "dir TEXT, src_type TEXT, statut TEXT, zone_top REAL, zone_bottom REAL, pattern TEXT, trade_id INTEGER)", commit=True)
+_QMLG_M = ("tf", "pattern", "src_type", "statut", "zone_top", "zone_bottom", "rr1", "rr2", "tp_rr", "tp_mode", "be_rr",
+           "atr_on", "atr_val", "htf_on", "sd_on")
+
+
+def get_qmlg_reports():
+    """Rapports automatiques QML GAGNANT (sessions + soir) activés ? Clé « qmlg_reports », ON par défaut."""
+    return _get_bool_setting("qmlg_reports", True)
+
+
+def get_qmlg_report_hour():
+    raw = get_setting("qmlg_report_hour")
+    return int(raw) if raw is not None and str(raw).isdigit() and 0 <= int(raw) <= 23 else QMLG_REPORT_HOUR
+
+
+# --- vivacité du CHoCH (filtre du QML GAGNANT, OFF par défaut) -----------------------------------------------------------
+QMLG_VIV_BODY_ATR = _env_float("QMLG_VIV_BODY_ATR", 0.8)   # bougie cassante (ou la suivante) : corps >= N x ATR, dans le sens du QML
+QMLG_VIV_LEG_ATR = _env_float("QMLG_VIV_LEG_ATR", 2.0)     # jambe de la cassure >= N x ATR ...
+QMLG_VIV_BARS = _env_int("QMLG_VIV_BARS", 6)               # ... partie d'au plus N bougies avant la cassure (un CHoCH lent / hésitant est refusé)
+
+
+def get_qmlg_viv_on():
+    """Vivacité du CHoCH exigée ? (clé « qmlg_viv »). OFF par défaut : sans activation, le moteur est strictement inchangé."""
+    return _get_bool_setting("qmlg_viv", False)
+
+
+def qmlg_vivacity(q, candles):
+    """(ok, texte) : le CHoCH du QML `q` s'est-il fait avec de la VIVACITÉ (displacement) ? Il faut (1) une bougie cassante, ou la suivante, au
+    corps >= QMLG_VIV_BODY_ATR x ATR dans le sens du QML et (2) une jambe >= QMLG_VIV_LEG_ATR x ATR depuis le dernier extrême des
+    QMLG_VIV_BARS bougies précédentes. Cassure introuvable / ATR indisponible : refusé (filtre ON = jamais de signal non vérifié)."""
+    buy = q.get("dir") == "bull"
+    tb = _sd_ts((q.get("choch") or {}).get("break_time"))
+    if tb is None:
+        return False, "CHoCH introuvable"
+    ks = [i for i, c in enumerate(candles) if _sd_ts(c.get("t")) is not None and _sd_ts(c.get("t")) <= tb]
+    k = ks[-1] if ks else None
+    if k is None or k < QMLG_ATR_PERIOD + 1:
+        return False, "CHoCH introuvable"
+    pre = candles[:k]
+    atr = _qmlg_atr({"h": [c["h"] for c in pre], "l": [c["l"] for c in pre], "c": [c["c"] for c in pre]})
+    if not atr or atr <= 0:
+        return False, "ATR indisponible"
+    imp = candles[k:k + 2]
+    body = max(((c["c"] - c["o"]) if buy else (c["o"] - c["c"])) for c in imp)
+    if body < QMLG_VIV_BODY_ATR * atr:
+        return False, f"CHoCH mou : corps {max(body, 0) / atr:.2f} ATR < {QMLG_VIV_BODY_ATR:g}"
+    lo = candles[max(0, k - QMLG_VIV_BARS):k + 1]
+    leg = (max(c["c"] for c in imp) - min(c["l"] for c in lo)) if buy else (max(c["h"] for c in lo) - min(c["c"] for c in imp))
+    if leg < QMLG_VIV_LEG_ATR * atr:
+        return False, f"CHoCH lent : jambe {max(leg, 0) / atr:.1f} ATR < {QMLG_VIV_LEG_ATR:g} en {QMLG_VIV_BARS} bougies"
+    return True, f"vif : corps {body / atr:.1f} ATR, jambe {leg / atr:.1f} ATR"
+
+
+def qmlg_viv_menu_text():
+    return (f"⚡ <b>Vivacité du CHoCH</b> : {'🟢 ON' if get_qmlg_viv_on() else '🔴 OFF'}"
+            + (f" · corps ≥ {QMLG_VIV_BODY_ATR:g} ATR et jambe ≥ {QMLG_VIV_LEG_ATR:g} ATR en {QMLG_VIV_BARS} bougies max (pas de CHoCH mou)" if get_qmlg_viv_on() else "") + "\n")
+
+
+def qmlg_viv_keyboard_rows():
+    return [[{"text": f"⚡ Vivacité CHoCH : {'ON ✅' if get_qmlg_viv_on() else 'OFF'}", "callback_data": "qmlg:viv"}]]
+
+
+# --- archivage au moment du signal (appelé par qmlg_alert_deliver / qmlg_alert_tick ; ne casse jamais le signal) -------------
+def qmlg_meta_save(trade_id, a, ev, tp_rr, be_rr):
+    """Archive ce qui n'est pas dans la table trades : réaction, type de source du QML, RR1 / RR2 prévus, réglages ATR / H1 / S&D."""
+    try:
+        fixed = get_qmlg_tp_rr()
+        _q("INSERT OR REPLACE INTO qmlg_meta(trade_id, tf, pattern, src_type, statut, zone_top, zone_bottom, rr1, rr2, tp_rr, tp_mode, "
+           "be_rr, atr_on, atr_val, htf_on, sd_on) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+           (trade_id, a.get("tf"), ev.get("pattern"), a.get("src_type"), a.get("statut"), a["zone"]["top"], a["zone"]["bottom"],
+            ev.get("rr1"), ev.get("rr2"), tp_rr, "AUTO" if fixed is None else f"RR{fixed:g}",
+            None if be_rr is None or be_rr >= QMLG_BE_OFF_RR else be_rr,
+            1 if get_qmlg_atr_on() else 0, get_qmlg_atr_value(), 1 if get_qmlg_htf_on() else 0, 1 if get_sd_on() else 0), commit=True)
+    except Exception:
+        traceback.print_exc(limit=-3)
+
+
+def qmlg_log_alert(event, a, pattern=None, trade_id=None, ts=None):
+    """Journal des fins d'alerte : « reaction » (trade créé), « invalid » (zone TRAVERSÉE sans réaction), « expired »."""
+    try:
+        _q("INSERT INTO qmlg_alert_log(ts, event, symbol, tf, dir, src_type, statut, zone_top, zone_bottom, pattern, trade_id) "
+           "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+           (int(ts if ts is not None else time.time()), event, a.get("symbol"), a.get("tf"), a.get("dir"), a.get("src_type"),
+            a.get("statut"), a["zone"]["top"], a["zone"]["bottom"], pattern, trade_id), commit=True)
+    except Exception:
+        traceback.print_exc(limit=-3)
+
+
+# --- lecture ---------------------------------------------------------------------------------------------------------------
+def qmlg_trades(t0, t1):
+    """Trades QML GAGNANT ouverts entre t0 (inclus) et t1 (exclu), avec leurs métadonnées (colonnes m_*). Ordres annulés exclus."""
+    sel = ", ".join(f"m.{c} AS m_{c}" for c in _QMLG_M)
+    rows = _q(f"SELECT t.*, {sel} FROM trades t LEFT JOIN qmlg_meta m ON m.trade_id=t.id WHERE t.kind='QMLG' "
+              "AND t.opened_ts>=? AND t.opened_ts<? AND COALESCE(t.outcome,'')<>'CANCELLED' ORDER BY t.opened_ts, t.id",
+              (t0, t1)).fetchall()
+    return [{k: r[k] for k in r.keys()} for r in rows]
+
+
+def qmlg_alert_events(t0, t1):
+    rows = _q("SELECT * FROM qmlg_alert_log WHERE ts>=? AND ts<? ORDER BY ts, id", (t0, t1)).fetchall()
+    return [{k: r[k] for k in r.keys()} for r in rows]
+
+
+def _qmlg_planned_rr(t):
+    """RR final prévu du trade : archive du signal, sinon relu depuis entrée / SL / TP."""
+    return float(t.get("m_tp_rr") or trade_tp_rr(t))
+
+
+# --- calculs (fonctions pures : testées sans réseau) -----------------------------------------------------------------------
+def _qmlg_dd(series):
+    """Drawdown maximal (creux sous le plus haut précédent) d'une courbe cumulée."""
+    cum = peak = dd = 0.0
+    for x in series:
+        cum += x
+        peak = max(peak, cum)
+        dd = max(dd, peak - cum)
+    return dd
+
+
+def _qmlg_pf(gain, loss):
+    """Profit factor = gains / pertes. None : aucun gain ni perte ; inf : gains sans aucune perte."""
+    if loss > 1e-9:
+        return gain / loss
+    return float("inf") if gain > 1e-9 else None
+
+
+def qmlg_stats(trs):
+    """Bilan façon rapport MT5 sur une liste de trades QMLG (R et $). Seuls les trades clôturés (TP / SL / BE) comptent."""
+    closed = sorted([t for t in trs if t.get("outcome") in ("TP", "SL", "BE")], key=lambda t: (t.get("closed_ts") or 0, t.get("id") or 0))
+    rs = [float(t.get("result_r") or 0.0) for t in closed]
+    us = [float(t.get("pnl_usd") or 0.0) for t in closed]
+    wins, losses = [x for x in rs if x > 1e-9], [x for x in rs if x < -1e-9]
+    gw, gl = sum(wins), -sum(losses)
+    uw, ul = sum(x for x in us if x > 0), -sum(x for x in us if x < 0)
+    best_w = best_l = cw = cl = 0
+    for r in rs:
+        if r > 1e-9:
+            cw, cl = cw + 1, 0
+        elif r < -1e-9:
+            cl, cw = cl + 1, 0
+        else:
+            cw = cl = 0   # un BE interrompt les séries (comme _max_loss_streak)
+        best_w, best_l = max(best_w, cw), max(best_l, cl)
+    dd_r, dd_u = _qmlg_dd(rs), _qmlg_dd(us)
+    hits = {}
+    for lvl in (1, 2, 3):   # un palier au-delà du TP prévu du trade n'est jamais suivi : il ne compte pas dans le dénominateur
+        elig = [t for t in closed if _qmlg_planned_rr(t) >= lvl - 1e-9]
+        hits[lvl] = (sum(1 for t in elig if t.get(f"rr{lvl}_hit")), len(elig))
+    by_sym = {}
+    for t in closed:
+        n, r = by_sym.get(t["symbol"], (0, 0.0))
+        by_sym[t["symbol"]] = (n + 1, r + float(t.get("result_r") or 0.0))
+    n_closed = len(closed)
+    return {"n": len(trs), "closed": n_closed, "open": len(trs) - n_closed,
+            "tp": sum(1 for t in closed if t["outcome"] == "TP"), "sl": sum(1 for t in closed if t["outcome"] == "SL"),
+            "be": sum(1 for t in closed if t["outcome"] == "BE"), "wins": len(wins), "losses": len(losses),
+            "winrate": (100.0 * len(wins) / (len(wins) + len(losses))) if (wins or losses) else 0.0,
+            "net_r": sum(rs), "gain_r": gw, "loss_r": -gl, "net_usd": sum(us), "gain_usd": uw, "loss_usd": -ul,
+            "pf": _qmlg_pf(gw, gl), "pf_usd": _qmlg_pf(uw, ul),
+            "expectancy": (sum(rs) / n_closed) if n_closed else 0.0,
+            "avg_win": (gw / len(wins)) if wins else 0.0, "avg_loss": (-gl / len(losses)) if losses else 0.0,
+            "best": max(rs) if rs else 0.0, "worst": min(rs) if rs else 0.0,
+            "dd_r": dd_r, "dd_usd": dd_u, "recovery": (sum(rs) / dd_r) if dd_r > 1e-9 else None,
+            "max_win_streak": best_w, "max_loss_streak": best_l, "rr_hits": hits, "by_symbol": by_sym}
+
+
+def qmlg_rr_simulation(trs, levels=QMLG_REPORT_SIM_RR):
+    """« Et si le TP avait été fixe à RRn ? » pour chaque n. Gagnant : le trade a atteint RRn (max_r). Perdant : SL plein touché sans
+    jamais atteindre RRn. Tout le reste (BE, TP plus court) est NON ÉVALUABLE et exclu. Retourne [(n, gagnants, perdants, net_R, pf)]."""
+    closed = [t for t in trs if t.get("outcome") in ("TP", "SL", "BE")]
+    out = []
+    for n in levels:
+        w = l = 0
+        for t in closed:
+            mx = float(t.get("max_r") or 0.0)
+            if t["outcome"] == "TP":
+                mx = max(mx, _qmlg_planned_rr(t))
+            if mx >= n - 1e-9:
+                w += 1
+            elif t["outcome"] == "SL":
+                l += 1
+        if w + l:
+            out.append((n, w, l, w * n - l, _qmlg_pf(w * n, l)))
+    return out
+
+
+# --- textes ----------------------------------------------------------------------------------------------------------------
+def _qmlg_r(x):
+    return f"{x:+.2f}R".replace("-", "−")
+
+
+def _qmlg_usd(x):
+    return f"{x:+.2f} $".replace("-", "−")
+
+
+def _qmlg_px(x, dec=2):
+    return f"{x:,.{dec}f}".replace(",", " ")
+
+
+def _qmlg_pf_txt(pf):
+    return "—" if pf is None else ("∞" if pf == float("inf") else f"{pf:.2f}")
+
+
+def _qmlg_rr_info(t):
+    """« RR1 1.80 · RR2 3.20 » (TP auto sur liquidité), « RR3 fixe » (TP fixe), ou « RR2 » pour un ancien trade sans archive."""
+    mode, rr1, rr2 = t.get("m_tp_mode"), t.get("m_rr1"), t.get("m_rr2")
+    if mode and mode != "AUTO":
+        return f"{mode} fixe"
+    if rr1:
+        return f"RR1 {rr1:.2f}" + (f" · RR2 {rr2:.2f} (TP final)" if rr2 else " (TP final)")
+    return f"RR{_qmlg_planned_rr(t):g}"
+
+
+def _qmlg_trade_lines(trs):
+    out, cum = [], 0.0
+    for i, t in enumerate(trs, 1):
+        dec = SYMBOLS.get(t["symbol"], {}).get("decimals", 2)
+        px = lambda v: _qmlg_px(v, dec)
+        hh = datetime.fromtimestamp(t["opened_ts"], timezone.utc).strftime("%Hh%M")
+        head = f"<b>{hh}</b> · {t['symbol']} {t.get('timeframe') or ''} · {t['side']} {px(t['entry'])}"
+        plan = f"   SL {px(t.get('sl_initial') or t['sl'])} · TP {px(t['tp'])} · {_qmlg_rr_info(t)}"
+        pat = _QMLG_PAT_FR.get(t.get("m_pattern"), t.get("m_pattern"))
+        src = " · ".join(x for x in (pat, f"source {t['m_src_type']}" + (f" ({t['m_statut']})" if t.get("m_statut") else "")
+                                     if t.get("m_src_type") else None) if x)
+        oc = t.get("outcome")
+        if oc in ("TP", "SL", "BE"):
+            r = float(t.get("result_r") or 0.0)
+            cum += r
+            icon = {"TP": "✅", "SL": "❌", "BE": "➖"}[oc]
+            lvls = " ".join(f"RR{lv}{'✔' if t.get(f'rr{lv}_hit') else '✖'}" for lv in (1, 2, 3) if _qmlg_planned_rr(t) >= lv - 1e-9)
+            out += [f"{i}. {icon} {head}", plan,
+                    f"   → <b>{oc}</b> {_qmlg_r(r)} ({_qmlg_usd(float(t.get('pnl_usd') or 0.0))}) · cumul {_qmlg_r(cum)}"
+                    + (f" · {lvls}" if lvls else "")]
+        else:
+            out += [f"{i}. ⏳ {head}", plan, "   → en cours"]
+        if src:
+            out.append(f"   {src}")
+    return out, cum
+
+
+def _qmlg_settings_line():
+    tp = get_qmlg_tp_rr()
+    return (f"⚙️ Réglages actuels : ATR {'ON %g' % get_qmlg_atr_value() if get_qmlg_atr_on() else 'OFF'} · Biais H1 "
+            f"{'ON' if get_qmlg_htf_on() else 'OFF'} · Supply/Demand {'ON' if get_sd_on() else 'OFF'} · BE {'ON' if get_qmlg_be_on() else 'OFF'} · "
+            f"TP {'AUTO' if tp is None else 'RR%g' % tp}")
+
+
+def _qmlg_session_of(t):
+    """Session d'un trade (d'après son heure d'entrée UTC) : Asie / Londres / New York / Soirée."""
+    h = datetime.fromtimestamp(t["opened_ts"], timezone.utc).hour
+    for name, h0, h1, _icon in FVGG_REPORT_SESSIONS:
+        if h0 <= h < h1:
+            return name
+    return "?"
+
+
+def _qmlg_group_lines(title, trs, keyfn, order=None, icons=None):
+    """Une ligne par groupe (session ou actif) : trades, TP / SL / BE, winrate, profit factor, net R / $, drawdown, pertes consécutives."""
+    groups = {}
+    for t in trs:
+        groups.setdefault(keyfn(t), []).append(t)
+    rows = {k: qmlg_stats(v) for k, v in groups.items()}
+    keys = [k for k in (order or []) if k in rows] + sorted((k for k in rows if k not in (order or [])), key=lambda k: -rows[k]["net_r"])
+    if not keys:
+        return []
+    L = ["", title]
+    for k in keys:
+        g = rows[k]
+        L.append(f"• {(icons or {}).get(k, '')} <b>{k}</b> : {g['n']} trade(s) · TP {g['tp']} · SL {g['sl']} · BE {g['be']} · "
+                 f"WR {g['winrate']:.0f} % · PF {_qmlg_pf_txt(g['pf'])} · {_qmlg_r(g['net_r'])} ({_qmlg_usd(g['net_usd'])}) · "
+                 f"DD −{g['dd_r']:.2f}R · pertes consécutives {g['max_loss_streak']}".replace("•  ", "• "))
+    return L
+
+
+def _qmlg_session_ranking(trs):
+    done = {}
+    for t in trs:
+        if t.get("outcome") in ("TP", "SL", "BE"):
+            done.setdefault(_qmlg_session_of(t), []).append(float(t.get("result_r") or 0.0))
+    if len(done) < 2:
+        return []
+    tot = {k: sum(v) for k, v in done.items()}
+    best, worst = max(tot, key=tot.get), min(tot, key=tot.get)
+    return [f"🥇 Meilleure session : <b>{best}</b> ({_qmlg_r(tot[best])}) · 🥉 la moins bonne : <b>{worst}</b> ({_qmlg_r(tot[worst])})"]
+
+
+def _qmlg_summary_lines(s, trs, sim=True, groups=None):
+    if not s["closed"] and not s["open"]:
+        return []
+    rrs = sorted({round(_qmlg_planned_rr(t), 1) for t in trs})
+    mode = (f"RR fixe {rrs[0]:g}" if len(rrs) == 1 else f"RR variable ({rrs[0]:g} à {rrs[-1]:g})") if rrs else "—"
+    L = [f"📊 {s['n']} trade(s) · ✅ TP {s['tp']} · ❌ SL {s['sl']} · ➖ BE {s['be']}" + (f" · ⏳ en cours {s['open']}" if s["open"] else ""),
+         f"🏆 Winrate : <b>{s['winrate']:.1f} %</b> (hors BE) · gagnants {s['wins']} / perdants {s['losses']}",
+         f"💎 Net : <b>{_qmlg_r(s['net_r'])}</b> ({_qmlg_usd(s['net_usd'])}) · gains {_qmlg_r(s['gain_r'])} · pertes {_qmlg_r(s['loss_r'])}",
+         f"⚖️ Profit factor : <b>{_qmlg_pf_txt(s['pf'])}</b> (en $ : {_qmlg_pf_txt(s['pf_usd'])}) · espérance {_qmlg_r(s['expectancy'])} / trade"]
+    if s["closed"]:
+        L += [f"📉 Drawdown max : −{s['dd_r']:.2f}R (−{s['dd_usd']:.2f} $)"
+              + (f" · facteur de récupération {s['recovery']:.2f}" if s["recovery"] is not None else ""),
+              f"🧊 Pertes consécutives max : <b>{s['max_loss_streak']}</b> · 🔥 Gains consécutifs max : {s['max_win_streak']}",
+              f"🎯 Gain moyen {_qmlg_r(s['avg_win'])} · perte moyenne {_qmlg_r(s['avg_loss'])} · meilleur {_qmlg_r(s['best'])} · pire {_qmlg_r(s['worst'])}",
+              "📌 RR atteints : " + " · ".join(f"RR{lv} {h}/{n}" for lv, (h, n) in s["rr_hits"].items() if n)]
+    L.append(f"🎯 Mode TP : {mode}")
+    if sim and s["closed"] >= 2:
+        rows = qmlg_rr_simulation(trs)
+        if rows:
+            L += ["", "🧪 <b>Et si le TP avait été fixe ?</b>"]
+            L += [f"• RR{n:g} : {w}G / {l}P · winrate {100.0 * w / (w + l):.0f} % · PF {_qmlg_pf_txt(pf)} · {_qmlg_r(net)} "
+                  f"({w + l}/{s['closed']} évaluables)" for n, w, l, net, pf in rows]
+            L.append("ℹ️ Trades fermés au BE ou à un TP plus court : non évaluables, donc RR élevé = estimation basse.")
+    if groups in ("both", "session"):   # rapport final : toutes les sessions (laquelle a donné quoi)
+        icons = {n: i for n, _a, _b, i in FVGG_REPORT_SESSIONS}
+        L += _qmlg_group_lines("🕒 <b>Par session</b>", trs, _qmlg_session_of, order=[n for n, _a, _b, _i in FVGG_REPORT_SESSIONS], icons=icons)
+        L += _qmlg_session_ranking(trs)
+    if groups in ("both", "asset"):     # chaque actif : or, paires, crypto…
+        L += _qmlg_group_lines("🌍 <b>Par actif</b>", trs, lambda t: t["symbol"])
+    return L
+
+
+def _qmlg_zone_lines(evs, limit=8):
+    if not evs:
+        return []
+    c = {"reaction": 0, "invalid": 0, "expired": 0}
+    for e in evs:
+        c[e["event"]] = c.get(e["event"], 0) + 1
+    L = [f"🧱 <b>Zones QML</b> : ✅ réaction {c['reaction']} · ❌ zone traversée sans réaction {c['invalid']} · ⌛ expirée {c['expired']}"]
+    for e in [x for x in evs if x["event"] in ("invalid", "expired")][:limit]:
+        dec = SYMBOLS.get(e["symbol"], {}).get("decimals", 2)
+        hh = datetime.fromtimestamp(e["ts"], timezone.utc).strftime("%Hh%M")
+        src = (e.get("src_type") or "QML") + (f" {e['statut']}" if e.get("statut") else "")
+        L.append(f"• {'❌ traversée' if e['event'] == 'invalid' else '⌛ expirée'} · {e['symbol']} {_tf_lbl(e['tf'])} "
+                 f"{'BUY' if e['dir'] == 'bull' else 'SELL'} · {src} · {_qmlg_px(e['zone_bottom'], dec)}–{_qmlg_px(e['zone_top'], dec)} · {hh}")
+    return L
+
+
+def qmlg_report(t0, t1, title, icon, subtitle="", sim=True, zones=True, groups="both"):
+    """Rapport complet d'une fenêtre [t0, t1[ (secondes UTC, d'après l'heure d'entrée). Fonctionne aussi sans aucun trade."""
+    trs, evs = qmlg_trades(t0, t1), (qmlg_alert_events(t0, t1) if zones else [])
+    head = [f"{icon} <b>QML GAGNANT — {title}</b>"] + ([subtitle] if subtitle else []) + ["━━━━━━━━━━━━━━━"]
+    body = []
+    if trs:
+        lines = _qmlg_trade_lines(trs)[0] if len(trs) <= QMLG_REPORT_MAX_TRADES else \
+            [f"({len(trs)} trades : détail trade par trade dans les rapports journaliers)"]
+        body += lines + ["━━━━━━━━━━━━━━━"] + _qmlg_summary_lines(qmlg_stats(trs), trs, sim=sim, groups=groups)
+    else:
+        body.append("Aucun trade QML GAGNANT sur cette période.")
+    z = _qmlg_zone_lines(evs)
+    if z:
+        body += ["", *z]
+    return "\n".join(head + body + ["", _qmlg_settings_line()])
+
+
+_QMLG_DAYS = ("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche")
+
+
+def qmlg_day_report(day_ts, final=True):
+    dt = datetime.fromtimestamp(day_ts, timezone.utc)
+    return qmlg_report(day_ts, day_ts + 86400, "Rapport final du soir" if final else "Rapport du jour", "🌙" if final else "📊",
+                       f"📅 {_QMLG_DAYS[dt.weekday()]} {dt.strftime('%d/%m/%Y')} (UTC)")
+
+
+def qmlg_session_report(day_ts, name, h0, h1, icon):
+    """Rapport d'une session (d'après l'heure d'entrée). None s'il n'y a eu aucun trade."""
+    if not qmlg_trades(day_ts + h0 * 3600, day_ts + h1 * 3600):
+        return None
+    dt = datetime.fromtimestamp(day_ts, timezone.utc)
+    return qmlg_report(day_ts + h0 * 3600, day_ts + h1 * 3600, f"Session {name}", icon,
+                       f"📅 {_QMLG_DAYS[dt.weekday()]} {dt.strftime('%d/%m/%Y')} · {h0:02d}h-{h1 % 24:02d}h UTC", sim=False, zones=False, groups="asset")
+
+
+def qmlg_period_report(kind="jour"):
+    """Rapport à la demande : jour (défaut) / semaine / mois / tout (depuis toujours)."""
+    d, w, mo = _period_starts()
+    t0, lbl = {"jour": (d, "du jour"), "semaine": (w, "de la semaine"), "mois": (mo, "du mois"),
+               "tout": (0, "global"), "global": (0, "global")}.get((kind or "jour").lower(), (d, "du jour"))
+    return qmlg_report(t0, max(d + 86400, now_ts() + 1), f"Rapport {lbl}", "📊",
+                       f"📅 jusqu'au {datetime.now(timezone.utc).strftime('%d/%m/%Y %Hh%M')} UTC")
+
+
+# --- envoi -----------------------------------------------------------------------------------------------------------------
+def _qmlg_split(txt, limit=3800):
+    """Découpe un long rapport en messages Telegram (< 4096 caractères), toujours entre deux lignes."""
+    parts, cur = [], ""
+    for line in txt.split("\n"):
+        if cur and len(cur) + len(line) + 1 > limit:
+            parts.append(cur)
+            cur = ""
+        cur += ("\n" if cur else "") + line
+    return parts + ([cur] if cur else [])
+
+
+def _qmlg_rep_send(txt):
+    """Rapports automatiques : au groupe (comme les signaux QML GAGNANT), sinon à l'admin."""
+    for part in _qmlg_split(txt):
+        if QMLG_ALERT_TO_GROUP and CHAT_ID_GROUPE:
+            to_group(part)
+        else:
+            to_admin(part)
+
+
+def qmlg_maybe_reports(now_ts_=None):
+    """Appelée à chaque cycle du bot. Envoie (1) le rapport de chaque session terminée — une fois, seulement s'il y a eu des trades, quand
+    ils sont tous clôturés ou QMLG_REPORT_WAIT_H heures après la fin — puis (2) le rapport final du soir. Chaque rapport part UNE fois."""
+    if not get_qmlg_reports():
+        return
+    now = int(now_ts_ if now_ts_ is not None else time.time())
+    nd = datetime.fromtimestamp(now, timezone.utc)
+    day0 = int(nd.replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
+    with _qmlg_rep_lock:
+        for d in (day0 - 86400, day0):
+            dkey = datetime.fromtimestamp(d, timezone.utc).strftime("%Y-%m-%d")
+            for name, h0, h1, icon in FVGG_REPORT_SESSIONS:
+                end = d + h1 * 3600
+                key = f"qmlg_rep:{dkey}:{name}"
+                if now < end or get_meta(key):
+                    continue
+                trs = qmlg_trades(d + h0 * 3600, end)
+                if trs and any(t["outcome"] not in ("TP", "SL", "BE") for t in trs) and now < end + QMLG_REPORT_WAIT_H * 3600:
+                    continue                      # des trades de la session sont encore ouverts : on attend
+                set_meta(key, 1)                  # marqué AVANT l'envoi : jamais deux fois le même rapport
+                txt = qmlg_session_report(d, name, h0, h1, icon) if trs else None
+                if txt:
+                    _qmlg_rep_send(txt)
+        nkey = f"qmlg_rep:{nd.strftime('%Y-%m-%d')}:soir"
+        if nd.hour >= get_qmlg_report_hour() and not get_meta(nkey) \
+                and (get_qmlg_on() or get_qmlg_alert_on() or qmlg_trades(day0, day0 + 86400)):
+            set_meta(nkey, 1)
+            _qmlg_rep_send(qmlg_day_report(day0))
+
+
+# --- auto-tests (python main.py --selftest) -------------------------------------------------------------------------------
+class TestQmlgRapports(unittest.TestCase):
+    """Rapports QML GAGNANT : bilan (PF, drawdown, séries), RR1/2/3, simulation TP fixe, zones, envoi unique, boutons."""
+    DAY = int(datetime(2026, 12, 14, tzinfo=timezone.utc).timestamp())
+    # (sens, issue, R, $, rr1_hit, rr prévu, max_r, be_hit)
+    SEQ = [("BUY", "TP", 2.0, 20.0, 1, 2.0, 2.2, 0), ("BUY", "SL", -1.0, -10.0, 0, 3.0, 0.4, 0), ("SELL", "SL", -1.0, -10.0, 1, 3.0, 1.2, 0),
+           ("BUY", "TP", 3.0, 30.0, 1, 3.0, 3.1, 0), ("SELL", "SL", -1.0, -10.0, 0, 3.0, 0.1, 0), ("BUY", "BE", 0.0, 0.0, 1, 3.0, 1.1, 1)]
+
+    def setUp(self):
+        self._keys = {k: _E.get_setting(k) for k in ("qmlg_reports", "qmlg_report_hour", "qmlg_on", "qmlg_alert_on", "qmlg_alert_tfs", "qmlg_tp_rr")}
+        self._saved = (_E.to_group, _E.to_admin, _E.CHAT_ID_GROUPE, _E.QMLG_ALERT_TO_GROUP)
+        self.sent = []
+        _E.to_group = lambda txt, photo=None, reply_to_message_id=None: self.sent.append(("g", txt))
+        _E.to_admin = lambda txt, reply_markup=None: self.sent.append(("a", txt))
+        _E.CHAT_ID_GROUPE, _E.QMLG_ALERT_TO_GROUP = "-100", True
+        self._clean()
+
+    def tearDown(self):
+        _E.to_group, _E.to_admin, _E.CHAT_ID_GROUPE, _E.QMLG_ALERT_TO_GROUP = self._saved
+        self._clean()
+        for k, v in self._keys.items():
+            if v is None:
+                _E._q("DELETE FROM settings WHERE key=?", (k,), commit=True)
+            else:
+                _E.set_setting(k, v)
+
+    def _clean(self):
+        _E._q("DELETE FROM qmlg_meta WHERE trade_id IN (SELECT id FROM trades WHERE kind='QMLG')", commit=True)
+        _E._q("DELETE FROM trades WHERE kind='QMLG'", commit=True)
+        _E._q("DELETE FROM qmlg_alert_log", commit=True)
+        _E._q("DELETE FROM meta WHERE key LIKE 'qmlg_rep:%'", commit=True)
+
+    def _seed(self, closed=True):
+        for i, (side, oc, r, usd, rr1, rr, mx, be) in enumerate(self.SEQ):
+            o = self.DAY + 9 * 3600 + i * 600
+            sg = 1 if side == "BUY" else -1
+            tid = _E.add_trade(signal_key=f"QMLG:T{i}", symbol="XAUUSD", side=side, kind="QMLG", timeframe="M15", entry=100.0, sl=99.0 if sg == 1 else 101.0,
+                               sl_initial=99.0 if sg == 1 else 101.0, tp=100.0 + sg * rr, risk_usd=10.0, lot=0.1, opened_ts=o,
+                               last_ts=o, status="CLOSED" if closed else "OPEN", be_hit=be, closed_ts=o + 300 if closed else None,
+                               outcome=oc if closed else None, result_r=r if closed else None, pnl_usd=usd if closed else None,
+                               rr1_hit=rr1, rr2_hit=1 if mx >= 2 else 0, rr3_hit=1 if mx >= 3 else 0, max_r=mx)
+            _E._q("INSERT INTO qmlg_meta(trade_id, tf, pattern, src_type, statut, rr1, rr2, tp_rr, tp_mode) VALUES (?,?,?,?,?,?,?,?,?)",
+                  (tid, 15, "ENGULFING" if i % 2 == 0 else "PIN_BAR", "retournement", "non mitigé", 1.8, rr, rr, "AUTO"), commit=True)
+
+    def test_stats_facon_mt5(self):
+        self._seed()
+        s = _E.qmlg_stats(_E.qmlg_trades(self.DAY, self.DAY + 86400))
+        self.assertEqual((s["closed"], s["tp"], s["sl"], s["be"], s["wins"], s["losses"]), (6, 2, 3, 1, 2, 3))
+        self.assertAlmostEqual(s["net_r"], 2.0); self.assertAlmostEqual(s["net_usd"], 20.0)
+        self.assertAlmostEqual(s["pf"], 5.0 / 3.0); self.assertAlmostEqual(s["winrate"], 40.0)
+        self.assertAlmostEqual(s["dd_r"], 2.0); self.assertAlmostEqual(s["dd_usd"], 20.0)
+        self.assertEqual((s["max_loss_streak"], s["max_win_streak"]), (2, 1))
+        self.assertEqual(s["rr_hits"][1], (4, 6), "RR1 atteint par 4 trades sur 6")
+        self.assertEqual(s["rr_hits"][2], (2, 6), "RR2 atteint par 2 trades sur 6 (TP prévu >= RR2 pour les 6)")
+        self.assertEqual(s["rr_hits"][3], (1, 5), "RR3 : le trade au TP prévu RR2 n'entre pas dans le dénominateur")
+        self.assertIsNone(_E.qmlg_stats([])["pf"])
+        self.assertEqual(_E._qmlg_pf(3.0, 0.0), float("inf"))
+
+    def test_simulation_tp_fixe_sans_rien_inventer(self):
+        self._seed()
+        sim = {n: (w, l) for n, w, l, _net, _pf in _E.qmlg_rr_simulation(_E.qmlg_trades(self.DAY, self.DAY + 86400))}
+        self.assertEqual(sim[1], (4, 2))
+        self.assertEqual(sim[2], (2, 3), "le BE à 1.1R n'est pas évaluable à RR2 : exclu")
+        self.assertEqual(sim[3], (1, 3), "le TP à RR2 n'est pas évaluable à RR3 : exclu")
+        self.assertEqual(sim[10], (0, 3), "RR10 : seuls les 3 SL pleins sont évaluables (estimation basse, annoncée dans le rapport)")
+        self.assertIn("évaluables", _E.qmlg_day_report(self.DAY))
+
+    def test_rapport_complet_contenu(self):
+        self._seed()
+        _E.qmlg_log_alert("invalid", {"symbol": "XAUUSD", "tf": 15, "dir": "bear", "src_type": "retournement", "statut": "non mitigé",
+                                      "zone": {"top": 2330.5, "bottom": 2328.0}}, ts=self.DAY + 11 * 3600)
+        _E.qmlg_log_alert("reaction", {"symbol": "XAUUSD", "tf": 15, "dir": "bull", "zone": {"top": 1.0, "bottom": 0.5}}, ts=self.DAY + 9 * 3600)
+        txt = _E.qmlg_day_report(self.DAY)
+        for part in ("Rapport final du soir", "09h00", "XAUUSD M15", "RR1 1.80", "AVALEMENT", "source retournement", "Profit factor", "1.67",
+                     "Drawdown max", "Pertes consécutives max : <b>2</b>", "RR1 4/6", "RR variable", "Et si le TP avait été fixe",
+                     "zone traversée sans réaction 1", "traversée", "Réglages actuels"):
+            self.assertIn(part, txt)
+        self.assertIn("lundi 14/12/2026", txt)
+        self.assertIn("Aucun trade", _E.qmlg_report(self.DAY + 86400, self.DAY + 2 * 86400, "x", "📊"))
+
+    def test_rr_fixe_affiche_comme_tel(self):
+        self._seed()
+        _E._q("UPDATE qmlg_meta SET tp_mode='RR3', tp_rr=3.0, rr1=3.0, rr2=NULL", commit=True)
+        _E._q("UPDATE trades SET tp=100.0+3.0 WHERE kind='QMLG' AND side='BUY'", commit=True)
+        _E._q("UPDATE trades SET tp=100.0-3.0 WHERE kind='QMLG' AND side='SELL'", commit=True)
+        txt = _E.qmlg_day_report(self.DAY)
+        self.assertIn("RR3 fixe", txt); self.assertIn("RR fixe 3", txt)
+
+    def test_trade_en_cours_et_decoupage(self):
+        self._seed(closed=False)
+        txt = _E.qmlg_day_report(self.DAY)
+        self.assertIn("en cours", txt); self.assertIn("⏳ en cours 6", txt)
+        big = "\n".join(f"ligne {i} " + "x" * 90 for i in range(200))
+        parts = _E._qmlg_split(big)
+        self.assertGreater(len(parts), 1); self.assertTrue(all(len(p) <= 3800 for p in parts))
+        self.assertEqual("\n".join(parts), big, "rien n'est perdu au découpage")
+
+    def test_envoi_unique_sessions_et_soir(self):
+        self._seed()
+        _E.set_setting("qmlg_reports", "1")
+        _E.qmlg_maybe_reports(self.DAY + 11 * 3600)                 # Londres pas finie
+        self.assertEqual(self.sent, [])
+        _E.qmlg_maybe_reports(self.DAY + 12 * 3600 + 60)            # Londres finie, trades clos : 1 rapport
+        self.assertEqual(len(self.sent), 1); self.assertIn("Session Londres", self.sent[0][1]); self.assertEqual(self.sent[0][0], "g")
+        _E.qmlg_maybe_reports(self.DAY + 13 * 3600)
+        self.assertEqual(len(self.sent), 1, "jamais deux fois la même session")
+        _E.qmlg_maybe_reports(self.DAY + 21 * 3600 + 60)            # 21h : rapport final du soir
+        self.assertEqual(len(self.sent), 2); self.assertIn("Rapport final du soir", self.sent[1][1])
+        _E.qmlg_maybe_reports(self.DAY + 21 * 3600 + 1800); _E.qmlg_maybe_reports(self.DAY + 23 * 3600)
+        self.assertEqual(len(self.sent), 2, "le soir : une seule fois")
+
+    def test_session_attend_les_trades_ouverts_puis_part_apres_3h(self):
+        self._seed(closed=False)
+        _E.qmlg_maybe_reports(self.DAY + 12 * 3600 + 60)
+        self.assertEqual(self.sent, [], "trades encore ouverts : on attend")
+        _E.qmlg_maybe_reports(self.DAY + 15 * 3600 + 60)
+        self.assertEqual(len(self.sent), 1, "3 h après la fin : envoyé malgré les trades ouverts")
+
+    def test_rapports_coupes_et_admin_si_pas_de_groupe(self):
+        self._seed()
+        _E.set_setting("qmlg_reports", "0")
+        _E.qmlg_maybe_reports(self.DAY + 22 * 3600)
+        self.assertEqual(self.sent, [], "rapports auto OFF : rien")
+        _E.set_setting("qmlg_reports", "1"); _E.CHAT_ID_GROUPE = ""
+        _E.qmlg_maybe_reports(self.DAY + 22 * 3600)
+        self.assertTrue(self.sent and all(k == "a" for k, _ in self.sent), "pas de groupe : admin")
+
+    def test_heure_reglable_et_soir_vide_si_module_off(self):
+        _E.set_setting("qmlg_on", "0"); _E.set_setting("qmlg_alert_on", "0")
+        _E.qmlg_maybe_reports(self.DAY + 22 * 3600)
+        self.assertEqual(self.sent, [], "module OFF et aucun trade : pas de rapport vide")
+        _E.set_setting("qmlg_alert_on", "1"); _E.set_setting("qmlg_report_hour", "23")
+        _E.qmlg_maybe_reports(self.DAY + 22 * 3600)
+        self.assertEqual(self.sent, [], "avant l'heure réglée")
+        _E.qmlg_maybe_reports(self.DAY + 23 * 3600 + 5)
+        self.assertEqual(len(self.sent), 1); self.assertIn("Aucun trade", self.sent[0][1])
+
+    def test_menu_commande_et_periode(self):
+        kb = str(_E._qmlg_keyboard())
+        for cb in ("qmlg:rep", "qmlg:repnow", "qmlg:repweek", "qmlg:repmonth", "qmlg:repall"):
+            self.assertIn(cb, kb)
+        self.assertIn("Rapports", _E._qmlg_menu_text())
+        self.assertIn("Rapport du jour", _E.qmlg_period_report("jour"))
+        self.assertIn("Rapport global", _E.qmlg_period_report("tout"))
+        self.assertIn("Rapport de la semaine", _E.qmlg_period_report("semaine"))
+        txt, _kb = _E.handle_command("/qmlgrapport mois")
+        self.assertIn("Rapport du mois", txt)
+
+    def test_archivage_a_la_livraison_et_zone_traversee(self):
+        """Branchement réel : une réaction livrée archive trade + réaction ; une zone traversée est journalisée avec son type de source."""
+        sym, tf = "XAUUSD", 15
+        _E.set_setting("qmlg_tp_rr", "0")   # TP auto
+        a = {"key": "k", "symbol": sym, "tf": tf, "dir": "bull", "zone": {"top": 110.0, "bottom": 108.0}, "sl": 107.9, "atr": 1.0,
+             "tp1": 115.0, "tp1_kind": "SWING", "tp2": 120.0, "tp2_kind": "EQH", "last_t": 100, "entered": False, "src_type": "retournement",
+             "statut": "non mitigé"}
+        ev = {"type": "reaction", "alert": a, "pattern": "ENGULFING", "close": 109.0, "t": 1000, "risk": 1.1, "rr1": 5.5, "rr2": 10.0}
+        tid = _E.add_trade(signal_key="QMLG:hook", symbol=sym, side="BUY", kind="QMLG", timeframe="M15", entry=109.0, sl=107.9, sl_initial=107.9,
+                           tp=120.0, opened_ts=self.DAY + 3600, status="OPEN")
+        _E.qmlg_meta_save(tid, a, ev, 10.0, 5.0)
+        _E.qmlg_log_alert("reaction", a, pattern="ENGULFING", trade_id=tid)
+        m = _E.qmlg_trades(self.DAY, self.DAY + 86400)[0]
+        self.assertEqual((m["m_pattern"], m["m_src_type"], m["m_rr1"], m["m_rr2"], m["m_tp_mode"]), ("ENGULFING", "retournement", 5.5, 10.0, "AUTO"))
+        self.assertIn(m["m_atr_on"], (0, 1))
+        self.assertEqual(_E.qmlg_alert_events(0, 2 ** 40)[0]["event"], "reaction")
+        # zone traversée : qmlg_alert_tick la journalise (aucun message, aucun trade)
+        saved = (_E.get_candles, _E.qmlg_alert_symbols, _E._qmlg_alerts_load, _E._qmlg_alerts_save, _E.get_qmlg_alert_tfs)
+        store = {"k": dict(a, last_t=int(time.time()) - 3600)}
+        try:
+            _E.get_candles = lambda *x, **k: [{"t": store["k"]["last_t"] + 900, "o": 100.0, "h": 101.0, "l": 99.0, "c": 100.0}]
+            _E.qmlg_alert_symbols = lambda: [sym]
+            _E.get_qmlg_alert_tfs = lambda: [tf]
+            _E._qmlg_alerts_load = lambda: {k: dict(v) for k, v in store.items()}
+            _E._qmlg_alerts_save = lambda s: (store.clear(), store.update(s))
+            _E.qmlg_alert_tick()
+        finally:
+            (_E.get_candles, _E.qmlg_alert_symbols, _E._qmlg_alerts_load, _E._qmlg_alerts_save, _E.get_qmlg_alert_tfs) = saved
+        inv = [e for e in _E.qmlg_alert_events(0, 2 ** 40) if e["event"] == "invalid"]
+        self.assertEqual(len(inv), 1); self.assertEqual(inv[0]["src_type"], "retournement")
+        self.assertEqual(store, {}, "alerte supprimée")
+        self.assertIn("zone traversée sans réaction 1", _E.qmlg_report(0, 2 ** 40, "t", "📊"))
+
+    def test_max_r_suivi_par_track_trade(self):
+        """track_trade enregistre le plus haut RR atteint (max_r), qui alimente la simulation TP fixe."""
+        tid = _E.add_trade(signal_key="QMLG:mfe", symbol="XAUUSD", side="BUY", kind="QMLG", timeframe="M15", entry=100.0, sl=99.0, sl_initial=99.0,
+                           tp=104.0, risk_usd=10.0, lot=0.1, opened_ts=self.DAY, last_ts=0, status="OPEN", be_rr=99.0, max_r=0)
+        tr = dict(_E._q("SELECT * FROM trades WHERE id=?", (tid,)).fetchone())
+        cs = [{"t": 900, "o": 100.0, "h": 101.5, "l": 99.5, "c": 101.0}, {"t": 1800, "o": 101.0, "h": 102.6, "l": 100.2, "c": 101.0},
+              {"t": 2700, "o": 101.0, "h": 101.2, "l": 98.5, "c": 99.0}]
+        _E.track_trade(tr, cs)
+        row = _E._q("SELECT outcome, result_r, max_r FROM trades WHERE id=?", (tid,)).fetchone()
+        self.assertEqual(row["outcome"], "SL"); self.assertAlmostEqual(row["max_r"], 2.6, places=2)
+
+
+    def test_acces_telegram_menu_actifs_et_rapports(self):
+        """Le menu QML GAGNANT s'ouvre depuis le menu principal ET depuis Paramètres signal ; il montre les 24 actifs et les rapports tout en haut."""
+        self.assertIn("qmlg:home", str(_E._menu_keyboard()))
+        self.assertIn("qmlg:home", str(_E._signal_keyboard()))
+        self.assertIn("qml:home", str(_E._signal_keyboard()), "l'ancien QML reste accessible, mais bien nommé")
+        self.assertIn("Quasimodo", str(_E._signal_keyboard()))
+        rows = _E._qmlg_keyboard()["inline_keyboard"]
+        top = str(rows[:5])
+        for cb in ("qmlg:alert", "sig:sym", "qmlg:rep", "qmlg:repnow", "qmlg:repweek", "qmlg:repmonth", "qmlg:repall"):
+            self.assertIn(cb, top, cb + " doit être dans les premières lignes du menu")
+        self.assertEqual(len(_E.SYMBOLS), 24)
+        self.assertIn(f"{len(_E.SYMBOLS)}/{len(_E.SYMBOLS)} ON", str(rows[1]))
+        _E.set_setting("qmlg_alert_on", "0")
+        self.assertIn("rapports seront vides", _E._qmlg_menu_text())
+        _E.set_setting("qmlg_alert_on", "1")
+        self.assertNotIn("rapports seront vides", _E._qmlg_menu_text())
+        self.assertLess(len(_E._qmlg_menu_text()), 4000, "limite Telegram 4096")
+
+    # --- détail par session / par actif ---------------------------------------------------------------------------------
+    def test_rapport_par_session_et_par_actif(self):
+        self._seed()
+        _E._q("UPDATE trades SET symbol='EURUSD' WHERE signal_key IN ('QMLG:T1','QMLG:T2')", commit=True)
+        for k in ("QMLG:T3", "QMLG:T4"):   # ces deux trades passent en session New York
+            _E._q("UPDATE trades SET opened_ts=opened_ts+18000, closed_ts=closed_ts+18000 WHERE signal_key=?", (k,), commit=True)
+        final = _E.qmlg_day_report(self.DAY)
+        for part in ("Par session", "Londres</b> : 4 trade(s)", "New York</b> : 2 trade(s) · TP 1 · SL 1", "Meilleure session : <b>New York</b> (+2.00R)",
+                     "la moins bonne : <b>Londres</b>", "Par actif", "XAUUSD</b> : 4 trade(s) · TP 2 · SL 1 · BE 1 · WR 67 %",
+                     "EURUSD</b> : 2 trade(s) · TP 0 · SL 2 · BE 0 · WR 0 %"):
+            self.assertIn(part, final)
+        ses = _E.qmlg_session_report(self.DAY, "Londres", 7, 12, "🌅")
+        self.assertIn("Par actif", ses); self.assertIn("EURUSD</b> : 2 trade(s)", ses); self.assertIn("Winrate", ses); self.assertIn("Profit factor", ses)
+        self.assertNotIn("Par session", ses, "la session ne se compare pas à elle-même")
+        self.assertNotIn("Asie", ses)
+        self.assertEqual(_E._qmlg_session_of({"opened_ts": self.DAY + 2 * 3600}), "Asie")
+        self.assertEqual(_E._qmlg_session_of({"opened_ts": self.DAY + 23 * 3600}), "Soirée")
+
+    # --- vivacité du CHoCH -----------------------------------------------------------------------------------------------
+    @staticmethod
+    def _flat(n=30, t0=1_800_000_000):
+        return [{"t": t0 + i * 900, "o": 100.0, "h": 100.5, "l": 99.5, "c": 100.1} for i in range(n)]
+
+    def _viv(self, bar, buy=True, extra=None):
+        cs = self._flat()
+        cs.append(bar)
+        cs.append(extra or {"t": bar["t"] + 900, "o": bar["c"], "h": bar["c"] + 0.1, "l": bar["c"] - 0.2, "c": bar["c"] + 0.05})
+        return _E.qmlg_vivacity({"dir": "bull" if buy else "bear", "choch": {"break_time": bar["t"]}}, cs)
+
+    def test_vivacite_choch(self):
+        t = 1_800_000_000 + 30 * 900
+        ok, txt = self._viv({"t": t, "o": 99.6, "h": 101.9, "l": 99.5, "c": 101.8})
+        self.assertTrue(ok, txt); self.assertIn("vif", txt)
+        ok, txt = self._viv({"t": t, "o": 100.0, "h": 100.6, "l": 99.9, "c": 100.5})
+        self.assertFalse(ok); self.assertIn("mou", txt)
+        ok, txt = self._viv({"t": t, "o": 100.0, "h": 101.0, "l": 99.9, "c": 100.9})
+        self.assertFalse(ok); self.assertIn("lent", txt)
+        ok, txt = self._viv({"t": t, "o": 100.4, "h": 100.5, "l": 98.2, "c": 98.3}, buy=False)   # vente : même exigence, sens inverse
+        self.assertTrue(ok, txt)
+        ok, txt = self._viv({"t": t, "o": 99.6, "h": 101.9, "l": 99.5, "c": 101.8}, buy=False)   # CHoCH haussier lu comme vendeur : refusé
+        self.assertFalse(ok)
+        ok, txt = _E.qmlg_vivacity({"dir": "bull", "choch": {"break_time": None}}, self._flat())
+        self.assertFalse(ok); self.assertIn("introuvable", txt)
+
+    def test_vivacite_menu_et_reglage(self):
+        old = _E.get_setting("qmlg_viv")
+        try:
+            _E.set_setting("qmlg_viv", "0")
+            self.assertFalse(_E.get_qmlg_viv_on())
+            self.assertIn("qmlg:viv", str(_E._qmlg_keyboard())); self.assertIn("Vivacité", _E._qmlg_menu_text())
+            _E.set_setting("qmlg_viv", "1")
+            self.assertIn("pas de CHoCH mou", _E.qmlg_viv_menu_text())
+        finally:
+            _E.set_setting("qmlg_viv", old if old is not None else "0")
+        self.assertIn("viv", _E._QMLG_REASON_LBL)
+
+    # --- imbalances (FVG) HTF non mitigées -------------------------------------------------------------------------------
+    def _fvg_series(self, low_after=None, gap_low=101.2):
+        cs = self._flat(20)
+        t = cs[-1]["t"]
+        cs += [{"t": t + 900, "o": 100.0, "h": 100.5, "l": 99.5, "c": 100.2},
+               {"t": t + 1800, "o": 100.2, "h": 102.0, "l": 100.1, "c": 101.9},
+               {"t": t + 2700, "o": 101.9, "h": 102.5, "l": gap_low, "c": 102.3}]
+        for j in range(4):
+            cs.append({"t": t + 3600 + j * 900, "o": 102.3, "h": 102.8, "l": low_after if (low_after and j == 2) else 101.9, "c": 102.4})
+        return cs
+
+    def test_fvg_htf_non_mitigee(self):
+        _E.set_setting("sd_touches", "0")
+        z = _E.sd_detect_fvg(self._fvg_series())
+        self.assertEqual([(x["kind"], x["src"], x["status"]) for x in z], [("demand", "FVG", "fresh")])
+        self.assertAlmostEqual(z[0]["bottom"], 100.5); self.assertAlmostEqual(z[0]["top"], 101.2)
+        self.assertEqual(_E.sd_detect_fvg(self._fvg_series(low_after=100.8))[0]["status"], "mitigated", "le prix est revenu dans le trou")
+        self.assertEqual(_E.sd_detect_fvg(self._fvg_series(gap_low=100.6)), [], "trou de 0.1 : trop petit, pas stratégique")
+        cs = self._fvg_series()   # imbalance baissière = Supply
+        bear = [{"t": c["t"], "o": 200 - c["o"], "h": 200 - c["l"], "l": 200 - c["h"], "c": 200 - c["c"]} for c in cs]
+        zb = _E.sd_detect_fvg(bear)
+        self.assertEqual([(x["kind"], x["status"]) for x in zb], [("supply", "fresh")])
+
+    def test_fvg_utilisee_par_le_filtre_sd(self):
+        _E.set_setting("sd_touches", "0")
+        keep = {k: _E.get_setting(k) for k in ("sd_fvg", "sd_on")}
+        saved = _E.get_candles
+        try:
+            _E.get_candles = lambda *a, **k: self._fvg_series()
+            q = {"dir": "bull", "zone": {"top": 101.0, "bottom": 100.7}, "choch": {"break_time": 1_800_000_000 + 40 * 900}}
+            _E.set_setting("sd_fvg", "0"); _E._sd_cache.clear()
+            self.assertFalse(_E.sd_check_qml("XAUUSD", 5, q)[0], "FVG OFF : cette zone n'existe pas pour le filtre")
+            _E.set_setting("sd_fvg", "1"); _E._sd_cache.clear()
+            ok, txt = _E.sd_check_qml("XAUUSD", 5, q)
+            self.assertTrue(ok, txt); self.assertIn("FVG demand", txt)
+            self.assertIn("qmlg:sdf", str(_E.sd_keyboard_rows()) if _E.get_sd_on() else "qmlg:sdf")
+        finally:
+            _E.get_candles = saved; _E._sd_cache.clear()
+            for k, v in keep.items():
+                _E.set_setting(k, v if v is not None else "0")
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv:
         sys.exit(_selftest())
     main()
+
 
 
 
